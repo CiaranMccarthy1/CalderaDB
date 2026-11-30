@@ -1,17 +1,8 @@
 # CalderaDB
 
-CalderaDB is an access-aware, tiered NoSQL document database written in C11. It combines low-latency in-memory operations with durable append-only disk storage by automatically promoting frequently accessed ("hot") data and demoting colder records based on configurable eviction policies.
-
----
-
-## Overview
-
-CalderaDB provides high throughput and low-latency key-value/document operations via a two-tier storage hierarchy:
-- **Hot Tier (Memory):** An in-memory hash table using FNV-1a hashing and LRU eviction, protected by `pthread_rwlock` for thread-safe concurrent reads and exclusive writes.
-- **Cold Tier (Disk):** An append-only log file (`data.flux`) with 64-bit checksum verification per record and automated index reconstruction for crash recovery.
-- **Storage Engine:** An adaptive coordinator that manages promotions (cold-to-hot on cache hits) and demotions (hot-to-cold upon reaching memory capacity).
-
----
+CalderaDB is a tiered NoSQL key-value store written in C11. It records
+mutations in an append-only disk log and caches recently used documents in
+memory. The cache uses least-recently-used (LRU) eviction.
 
 ## Architecture
 
@@ -24,16 +15,16 @@ CalderaDB provides high throughput and low-latency key-value/document operations
                               v
 +-------------------------------------------------------------+
 |                         TCP Server                          |
-|         (Thread-safe connection handling, select/I/O)       |
+|         (poll listener, one worker per connection)       |
 +-------------------------------------------------------------+
                               |
                               v
 +-------------------------------------------------------------+
 |                       Storage Engine                        |
-|            (Tier Coordinator, Promotion & Demotion)         |
+|            (Tier Coordinator, Promotion & Eviction)         |
 +-------------------------------------------------------------+
             |                                     |
-            v (Hot Hits / Writes)                 v (Cold Reads / Evictions)
+            v (Hot Hits / Writes)                 v (Cold Reads / Log Writes)
 +------------------------+           +------------------------+
 |        Hot Tier        |           |       Cold Tier        |
 |  (In-Memory Hash Table |           |  (Append-Only Log:     |
@@ -42,29 +33,16 @@ CalderaDB provides high throughput and low-latency key-value/document operations
 ```
 
 ### Component Details
-1. **TCP Server:** Bounded connection workers handling concurrent client requests and dispatching them to the storage coordinator.
-2. **Storage Engine:** Routes `GET`, `SET`, and `DEL` operations between tiers. The engine records mutations in the disk log and evicts cached copies when the hot tier fills.
-3. **Hot Tier:** Memory-resident store utilizing an open-addressed/chained hash table with automatic 2x resizing at 75% load factor and millisecond-accurate access tracking.
-4. **Cold Tier:** Append-only log storage (`data.flux`) alongside an in-memory index. Write operations append binary records with trailing checksums; deletes are marked via tombstone index updates.
-
----
-
-## Features
-
-- **Tiered Storage Architecture:** Automatic data migration between RAM and disk based on access frequency.
-- **Text-Based Wire Protocol:** Simple, human-readable TCP command interface compatible with `nc`, `telnet`, and standard client libraries.
-- **Concurrent Access:** Hot tier concurrency managed via read/write locks (`pthread_rwlock_t`).
-- **Data Integrity:** xxHash64 checksum embedded in every persisted record to catch data corruption.
-- **Crash Recovery:** Fast startup recovery scanning `data.flux` to rebuild the index table.
-- **Cold Tier Compaction:** Garbage collection and reclamation of space from superseded or deleted records.
-- **Dynamic Hash Table:** FNV-1a hash distribution with dynamic rehashing at 0.75 load factor.
-- **Graceful Shutdown:** Handles `SIGINT` and `SIGTERM` to flush writes and cleanly release system resources.
+1. **TCP Server** polls the loopback listener and dispatches each accepted connection to a dedicated thread, up to 128 active connections.
+2. **Storage Engine** writes mutations to the disk log and caches documents that fit. Reads that miss the cache can promote documents from disk. Documents with expiration deadlines stay on disk.
+3. **Hot Tier** uses a chained FNV-1a hash table protected by a read/write lock. The table attempts to double before an insertion when the load factor is at least 75%. A mutex protects the LRU list, which supports constant-time unlinking and moving entries to the front.
+4. **Cold Tier** stores records in `data.flux` and maintains an in-memory offset index. A chain of updates or deletions can be compacted into a new log containing the live records.
 
 ---
 
 ## Storage Format
 
-Persisted records in `data.flux` use a fixed binary layout with variable-length key and payload fields followed by an integrity checksum:
+Value records in `data.flux` use the following layout. Integer fields use the host byte order.
 
 ```
 +-------------------+--------------------+----------------------+-----------------------+-------------------+
@@ -82,22 +60,31 @@ Persisted records in `data.flux` use a fixed binary layout with variable-length 
 | `payload` | `uint8_t[]` | $M$ Bytes | Document payload / serialized data |
 | `checksum` | `uint64_t` | 8 Bytes | 64-bit checksum calculated over the payload |
 
-On startup, `cold_tier_recover()` performs a sequential pass over `data.flux`, validating each record's length and checksum before loading index entries into memory.
+A delete writes a tombstone with `payload_len = 0xFFFFFFFF`, no payload,
+and a zero checksum field. An expiration record uses `payload_len = 0xFFFFFFFE`,
+an 8-byte Unix deadline in seconds, and a checksum of the deadline bytes.
+Value and expiration checksums use xxHash64 with native-endian word loads.
+Checksums cover the payload or deadline bytes only.
+
+On startup, `cold_tier_recover()` scans `data.flux` to rebuild the index.
+It truncates an incomplete trailing record when recovery can identify one.
+A checksum mismatch in a complete record causes startup to fail.
 
 ---
 
 ## Wire Protocol Reference
 
-CalderaDB communicates over standard TCP using newline-delimited (`\n`) text commands. Responses follow a prefixed return format (`+` for success, `-` for errors, `$` for values/counts).
+CalderaDB accepts LF or CRLF command lines over TCP. Reply lines end in CRLF. Success replies start with `+`, errors with `-`, and binary value headers with `$`.
 
 | Command | Syntax | Success Response | Error Response | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| **`PING`** | `PING` | `+PONG` | `-ERR <msg>` | Health check / ping server |
+| **`PING`** | `PING` | `+PONG` | `-ERR <msg>` | Check that the server responds |
 | **`SET`** | `SET <key> <value>` | `+OK` | `-ERR <msg>` | Insert or update document |
-| **`CAS`** | `CAS <key> <expected> <value>` | `+OK` | `-MISMATCH` for a missing key or unequal value | Atomically replace an exact value. Expected text is a single token. |
-| **`GET`** | `GET <key>` | `+<value>` | `-NOT_FOUND` | Retrieve document value by key |
-| **`DEL`** | `DEL <key>` | `+OK` | `-NOT_FOUND` | Remove document from storage |
-| **`STATS`** | `STATS` | `+<stats_string>` | `-ERR <msg>` | Retrieve server and tier metrics |
+| **`CAS`** | `CAS <key> <expected> <value>` | `+OK` | `-MISMATCH` for a missing key or unequal value, or `-ERR <msg>` | Atomically replace an exact value. The expected field ends at the next space and can be empty. |
+| **`GET`** | `GET <key>` | `+<value>` | `-NOT_FOUND` or `-ERR <msg>` | Retrieve a text value. Use `BGET` for values containing NUL, LF or CR, or exceeding 8190 bytes. |
+| **`DEL`** | `DEL <key>` | `+OK` | `-NOT_FOUND` or `-ERR <msg>` | Remove document from storage |
+| **`STATS`** | `STATS` | `+<stats_string>` | `-ERR <msg>` | Retrieve engine and tier metrics |
+| **`READY`** | `READY` | `+READY` | `-ERR storage unhealthy` | Check whether the cold tier reports itself writable |
 
 ---
 
@@ -107,16 +94,18 @@ CalderaDB communicates over standard TCP using newline-delimited (`\n`) text com
 CalderaDB/
 ├── include/calderadb/             # Public & internal headers
 │   ├── calderadb.h                # Master include file
+│   ├── config.h                   # Configuration API
 │   ├── core/types.h               # Core types (document_t, doc_id_t, etc.)
 │   ├── engine/engine.h            # Storage engine & tier coordinator
 │   ├── hot/hotTier.h              # Hot tier API & structures
 │   ├── cold/coldTier.h            # Cold tier API & persistence
-│   ├── eviction/evictionPolicy.h  # LRU/LFU/Sliding window eviction policies
-│   ├── network/server.h           # Non-blocking TCP server
+│   ├── eviction/evictionPolicy.h  # Eviction policy type definitions
+│   ├── network/server.h           # TCP server API
 │   └── util/hashTable.h           # FNV-1a hash table implementation
 ├── src/                           # C source implementations
 │   ├── coldTier.c                 # Append-only log and recovery logic
 │   ├── config.c                   # Configuration loader and defaults
+│   ├── engine.c                   # Storage engine and tier coordination
 │   ├── hashTable.c                # Hash table with dynamic resizing
 │   ├── hotTier.c                  # Concurrent memory store & LRU tracking
 │   ├── main.c                     # Entrypoint & CLI parser
@@ -124,15 +113,16 @@ CalderaDB/
 │   └── types.c                    # Type constructors & destructors
 ├── tests/                         # Unit and integration test suites
 │   ├── testColdTier.c             # Cold tier durability, recovery & tombstone tests
-│   ├── testEngine.c               # Engine coordinator, cold fallback & rwlock tests
+│   ├── testEngine.c               # Engine CRUD, cold reads and concurrent readers
 │   ├── testEviction.c             # O(1) LRU eviction order & capacity tests
 │   ├── testHashTable.c            # Hash table unit tests
-│   └── testHotTier.c              # Hot tier concurrency and LRU tests
+│   ├── testHotTier.c              # Hot tier insertion and lookup tests
+│   └── testServer.py              # TCP integration tests
 ├── bench/                         # Latency and throughput benchmarks
+│   ├── benchConcurrency.c        # Concurrent access benchmark
+│   ├── benchTCP.py                # Loopback TCP benchmark
 │   ├── benchLatency.c             # Operation latency benchmarks (p50/p95/p99)
 │   └── benchThroughput.c          # Spillover & tiered throughput benchmarks
-├── scripts/                       # Helper scripts (benchmarking, profiling)
-│   └── runBenchmarks.sh
 └── Makefile                       # GNU Make build definition
 ```
 
@@ -141,27 +131,29 @@ CalderaDB/
 ## Building
 
 ### Requirements
-- GCC 4.9+ or Clang (supporting C11 standard)
+- A C11 compiler with GNU extensions (GCC by default or Clang via `make CC=clang`)
 - GNU Make
-- POSIX-compliant operating system (Linux / macOS)
-- Standard libraries: `pthread`, `m`
+- Linux is covered by CI. The source also has a macOS disk-sync path.
+- POSIX threads and the math library (`-lpthread -lm`)
+- Python 3 for the TCP integration tests and benchmark, and Valgrind for `make valgrind`
 
 ### Build Targets
 
 ```bash
-# Build the production server binary (bin/calderadb)
+# Build the server binary (bin/calderadb)
 make
 
-# Build and run the entire test suite (5 suites)
+# Build and run the five C test suites
 make test
 
-# Build and execute performance benchmarks
+# Build and run the C benchmarks
 make bench
 
-# Build and test with AddressSanitizer, LeakSanitizer, and UndefinedBehaviorSanitizer
+# Rebuild and run the C tests and benchmarks with ASan and UBSan
 make debug
 
-# Run memory leak and correctness checks under Valgrind
+# Run the C test binaries under Valgrind
+make test
 make valgrind
 
 # Remove compiled objects and binaries
@@ -172,37 +164,45 @@ make clean
 
 ## Configuration
 
-CalderaDB can be configured via CLI flags, configuration files, or default environment settings.
+CalderaDB starts with built-in defaults. Command-line options and settings loaded via `--config` are applied in argument order. Environment variables configure authentication, backups, and replication.
 
 ### Command-Line Arguments
 | Option | Default Value | Description |
 | :--- | :--- | :--- |
 | `--port <port>` | `9090` | TCP port for incoming client connections |
 | `--data-dir <path>` | `./calderadb-data` | Filesystem directory for cold tier storage files |
-| `--hot-capacity <MB>` | `1024` | Maximum RAM capacity allocated for hot tier (in MB) |
+| `--hot-capacity <MiB>` | `1024` | Hot-tier document budget in MiB. Process memory also includes the indexes and other overhead. |
 | `--sync-policy <policy>` | `everysec` | Durability policy for cold tier (`always`, `everysec`, `no`) |
 | `--config <path>` | — | Path to configuration file |
+| `--compact` | — | Compact the log offline and exit |
+| `--promote` | — | Promote a standby snapshot and start serving |
 | `--help, -h` | — | Show command-line help |
 
-### Cold Tier Durability Policies (`--sync-policy`)
-Users can configure the fsync policy for disk writes to balance durability and write performance:
+### Configuration Files
 
-| Policy | Behavior | Durability Guarantee | Use Case |
-| :--- | :--- | :--- | :--- |
-| **`always`** | `fdatasync()` before acknowledging each mutation | Acknowledged mutations are synced to storage | Mission-critical data, financial transactions |
-| **`everysec`** *(default)* | Background thread issues `fdatasync()` once per second | Acknowledged mutations since the last successful sync may be lost | Recommended default; optimal performance/safety balance |
-| **`no`** | Relies on OS flushes during operation and syncs at clean close | High throughput; uncommitted trailing records pruned during crash recovery | Ephemeral caches, bulk loading, high ingestion workloads |
+Configuration files accept `key=value` lines for `port`, `data_dir`,
+`hot_capacity_mb` (in MiB), and `sync_policy`.
+
+### Cold Tier Durability Policies (`--sync-policy`)
+
+| Policy | Sync behavior |
+| :--- | :--- |
+| **`always`** | Syncs the log before acknowledging each mutation. |
+| **`everysec`** (default) | A background thread waits one second between sync attempts. Acknowledged mutations since the last successful sync may be lost in a crash. |
+| **`no`** | Skips per-mutation and background syncs. Normal shutdown attempts to sync the log. Acknowledged mutations may be lost in a crash. |
+
+Log sync uses `fdatasync()` on Linux and `F_FULLFSYNC` on macOS.
 
 ### Starting the Server
 
 ```bash
-# Run with default settings (port 9090, 1024MB RAM, everysec sync policy)
+# Run with default settings (port 9090, 1024 MiB hot-tier budget, everysec sync policy)
 ./bin/calderadb
 
-# Run with maximum durability (SYNC_ALWAYS)
+# Sync each mutation before acknowledging it
 ./bin/calderadb --sync-policy=always
 
-# Run with maximum throughput (SYNC_NO)
+# Skip periodic and per-mutation syncs
 ./bin/calderadb --port 6380 --data-dir ./data --sync-policy no
 ```
 
@@ -210,38 +210,44 @@ Users can configure the fsync policy for disk writes to balance durability and w
 
 ## Operating a single instance
 
+On normal shutdown, `SIGINT` and `SIGTERM` stop the listener, drain the
+connection workers, and trigger a final log sync attempt.
+
 Use an explicitly provisioned directory on persistent local storage with
 `--data-dir`. The server listens on IPv4 loopback and admits up to 128
 connections. For remote clients, keep the listener on loopback and use an
 authenticated, encrypted proxy or tunnel.
 
-Requests are limited to 4095 bytes before LF, including an optional CR.
+Command lines are limited to 4095 bytes before LF, including any CR.
+`SCAN` lines allow up to 262175 bytes before LF.
 `PING` checks the listener. Use `READY` for write readiness and `STATS` for
-the last successful sync, writable status, physical log bytes and live payload
-bytes. Storage failures are logged to standard error.
+writable status, physical log bytes, and indexed payload bytes. Indexed bytes
+can include expired records until compaction. The `last_sync` timestamp starts
+at open time and is updated during syncing or compaction. Storage I/O failures
+such as append and background sync errors are logged to standard error.
 
 ### Authentication and access
 
 Set `CALDERADB_CLIENT_TOKEN` for data access and `CALDERADB_ADMIN_TOKEN`
 for data access plus online maintenance. Send `AUTH <token>` on each new
-connection before issuing commands. Setting either variable requires authentication.
-With neither variable set, loopback clients can use data commands and online
-maintenance is disabled. Use distinct, high-entropy tokens. For remote access,
-carry the connection through the encrypted tunnel or proxy described above.
+connection before issuing commands. Setting either variable requires
+authentication, including for `PING` and `READY`. With neither variable set,
+loopback clients can use data commands and online maintenance is disabled.
+When configuring both tokens, use distinct, high-entropy values.
 
 ### Binary values, expiration and scans
 
 - `BSET <key> <length>\n` takes exactly that many raw bytes immediately
   after the header. There is no trailing separator. The maximum is 1 MiB.
   The reply is `+OK\r\n` on success. An invalid or unauthorized binary
-  header closes the connection.
+  header that passes line framing closes the connection.
 - `BGET <key>\n` replies with `$<length>\r\n` followed by exactly that many
   raw bytes, or an ordinary error line.
 - `EXPIRE <key> <seconds>\n` persists an expiration deadline in the disk log.
   Zero expires immediately. Replacing a key with SET, BSET or successful CAS
   clears its expiration. Expired keys disappear from reads and scans, and
-  compaction reclaims their records. A log with expiration records requires
-  this version of CalderaDB.
+  compaction reclaims their records. Open logs containing expiration records with
+  a build that supports that record type.
 - `SCAN <limit> <prefix-hex> <after-hex>\n` returns keys in byte order.
   Use lowercase hex, `-` for the empty prefix or the initial cursor, and a
   limit of 1–100. The reply starts with `+<count> <more>\r\n`, then one
@@ -261,13 +267,13 @@ For offline compaction, stop the server and run
 `bin/calderadb --data-dir /path/to/data --compact`. For an offline backup,
 copy the stopped server's data directory to backup storage. To verify either
 type of backup, restore the copy into a fresh directory, start a separate
-instance, and check a known value and a known deletion. Restore on the same
+instance on an unused port, and check a known value and a known deletion. Restore on the same
 byte order. The index is rebuilt from the log.
 
 ### Asynchronous replication and manual promotion
 
-Set `CALDERADB_REPLICA_DIR` on the primary to a dedicated, initially empty
-directory on standby storage. To survive loss of the primary host, place the
+Set `CALDERADB_REPLICA_DIR` on the primary to a dedicated, existing,
+initially empty directory on standby storage. To survive loss of the primary host, place the
 directory on storage reachable without that host and use a filesystem that
 provides shared advisory locks, atomic rename and durable sync. The primary
 publishes a full, synced snapshot on startup and repeats five seconds after
@@ -286,38 +292,28 @@ To establish another standby, configure a fresh, empty replica directory.
 ### TCP benchmark
 
 Run `make` followed by `python3 bench/benchTCP.py`. The benchmark uses one
-loopback client, 3,000 1 KiB values and a 1 MiB hot tier. These are local
-measurements on the development filesystem.
-
-| Policy | Operation | Ops/s | p95 | p99 |
-| --- | --- | ---: | ---: | ---: |
-| always | SET | 21,365 | 0.063 ms | 0.089 ms |
-| always | GET | 23,266 | 0.056 ms | 0.089 ms |
-| everysec | SET | 22,821 | 0.055 ms | 0.071 ms |
-| everysec | GET | 25,920 | 0.052 ms | 0.084 ms |
-
-Both logs were 3,139,890 bytes. Observed restart was 16.5 ms for `always`
-and 16.9 ms for `everysec`.
+loopback client at a time, 3,000 values of 1 KiB each, and a 1 MiB hot-tier
+budget. It reports SET and GET throughput, p95 and p99 latency, restart time
+to the first successful connection, and log size for `always` and
+`everysec`.
 
 ---
-
 
 ## Testing & Quality Assurance
 
 CalderaDB includes 5 dedicated unit test suites:
-- **`testColdTier`**: Append verification, real xxHash64 checksum validation, crash recovery index rebuilding, and disk tombstone persistence across restarts.
-- **`testEngine`**: Top-level coordinator CRUD, automatic promotion, cold-tier fallback for oversize documents, and multi-threaded reader concurrency.
-- **`testEviction`**: $\mathcal{O}(1)$ LRU doubly-linked list eviction order and memory threshold compliance.
-- **`testHashTable`**: Dynamic resizing at 75% load factor, collision chaining, and key removal.
-- **`testHotTier`**: Concurrency lock verification and boundary checks.
+- **`testColdTier`**: Append verification, checksum validation, crash recovery index rebuilding, and disk tombstone persistence across restarts.
+- **`testEngine`**: Coordinator CRUD, disk reads for oversized documents, and concurrent readers.
+- **`testEviction`**: LRU eviction order and the capacity limit.
+- **`testHashTable`**: Insertion, lookup, and key removal.
+- **`testHotTier`**: Insertion, lookup, and document counts.
 
 ```bash
-# Execute unit tests
-make test
-make all
+# Execute the C unit tests and Python TCP integration tests
+make all test
 python3 tests/testServer.py
 
-# Run tests under AddressSanitizer + LeakSanitizer + UBSan
+# Run C tests and benchmarks under ASan and UBSan
 make debug
 ```
 
@@ -325,40 +321,9 @@ make debug
 
 ## Roadmap
 
-### ✅ Implemented
-
-| Area | Detail |
-| :--- | :--- |
-| **Two-tier storage** | Hot (RAM hash table) + Cold (append-only binary log) |
-| **Automatic promotion** | Cold $\to$ Hot on cache-miss read |
-| **$\mathcal{O}(1)$ LRU eviction** | Intrusive doubly-linked list with head/tail pointers |
-| **Cold-tier fallback** | `engine_set` automatically falls back to disk when payload exceeds hot capacity |
-| **Crash recovery** | Sequential log scan rebuilds offset index at startup |
-| **Persisted tombstones** | Deleted keys write `0xFFFFFFFF` tombstones to prevent resurrection on restart |
-| **Cold-tier compaction** | Single-pass atomic rewrite via temp file + `rename` |
-| **Checksum integrity** | Real canonical xxHash64 per record, verified on cold read |
-| **Concurrent access** | `pthread_rwlock_t` on hot tier and engine layer for parallel readers; atomic metrics |
-| **TCP wire protocol** | Newline-delimited text; `PING / GET / SET / DEL / STATS` |
-| **Persistent connections** | Keep-alive loop with thread-per-client dispatch |
-| **Graceful shutdown** | `SIGINT`/`SIGTERM` flush and clean resource release |
-| **Build system** | GNU Make with `test`, `bench`, `debug` (ASan/UBSan/LSan), `valgrind` targets |
-| **Unit test suite** | 5 test suites covering cold tier, engine, eviction, hashtable, hot tier |
-| **Benchmarks** | `benchLatency` (p50/p95/p99) and `benchThroughput` (spillover hit ratios) |
-
----
-
-### 🔧 Planned (v1.1 scope)
-
-#### Protocol & Feature Additions
-- [x] Paginated `SCAN` prefix command
-- [x] Persistent `EXPIRE` with lazy expiration and compaction
-- [x] Authenticated `COMPACT` administrative TCP command
-- [ ] Configuration file loader (`calderadb.conf`)
-
-#### Advanced Storage & Indexing
-- [ ] Sliding-window access frequency tracking
-- [ ] Configurable eviction policies (LFU / adaptive ARC)
-- [ ] Epoll-based event loop for 10k+ concurrent client connections
+Ideas for future development include sliding-window access frequency
+tracking, LFU or ARC eviction, and an event-driven server for higher
+connection counts.
 
 ---
 
