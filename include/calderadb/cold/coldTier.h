@@ -18,12 +18,18 @@ typedef struct cold_tier cold_tier_t;
 
 /* Create/destroy */
 cold_tier_t* cold_tier_create(const char* data_dir, sync_policy_t sync_policy);
+cold_tier_t* cold_tier_open(const char* directory, sync_policy_t policy, bool promote);
 void cold_tier_destroy(cold_tier_t* tier);
 
 /* Core operations */
 bool cold_tier_append(cold_tier_t* tier, document_t* doc);
 document_t* cold_tier_read(cold_tier_t* tier, const doc_id_t* id);
 bool cold_tier_mark_deleted(cold_tier_t* tier, const doc_id_t* id);
+bool cold_tier_scan(cold_tier_t* tier, const doc_id_t* prefix, const doc_id_t* after,
+                    doc_id_t* keys, size_t limit, size_t* count, bool* more);
+bool cold_tier_expire(cold_tier_t* tier, const doc_id_t* id, uint64_t deadline);
+bool cold_tier_replicate(cold_tier_t* tier, const char* directory);
+bool cold_tier_backup(cold_tier_t* tier, const char* directory);
 bool cold_tier_compact(cold_tier_t* tier);
 
 /* Statistics and monitoring */

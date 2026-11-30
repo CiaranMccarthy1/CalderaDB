@@ -44,6 +44,7 @@ typedef struct document {
     version_t version;
     timestamp_t created_at;
     timestamp_t modified_at;
+    timestamp_t expires_at;
     checksum_t checksum;
     tier_t location;
     uint32_t access_count;

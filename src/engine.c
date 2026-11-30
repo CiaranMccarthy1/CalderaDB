@@ -1,5 +1,7 @@
 #include "calderadb/engine/engine.h"
 #include <stdlib.h>
+#include <errno.h>
+#include <time.h>
 #include <string.h>
 #include <pthread.h>
 
@@ -10,7 +12,7 @@ struct calderadb_engine {
     pthread_rwlock_t lock; 
 };
 
-calderadb_engine_t* engine_create_with_sync_policy(size_t hot_capacity, const char* data_dir, sync_policy_t sync_policy) {
+calderadb_engine_t* engine_open(size_t hot_capacity, const char* data_dir, sync_policy_t sync_policy, bool promote) {
     calderadb_engine_t* engine = calloc(1, sizeof(calderadb_engine_t));
     if (!engine) return NULL;
     
@@ -20,7 +22,7 @@ calderadb_engine_t* engine_create_with_sync_policy(size_t hot_capacity, const ch
         return NULL;
     }
     
-    engine->cold = cold_tier_create(data_dir, sync_policy);
+    engine->cold = cold_tier_open(data_dir, sync_policy, promote);
     if (!engine->cold) {
         hot_tier_destroy(engine->hot);
         free(engine);
@@ -29,6 +31,11 @@ calderadb_engine_t* engine_create_with_sync_policy(size_t hot_capacity, const ch
     
     pthread_rwlock_init(&engine->lock, NULL);
     return engine;
+}
+
+calderadb_engine_t* engine_create_with_sync_policy(size_t capacity, const char* directory,
+                                                    sync_policy_t policy) {
+    return engine_open(capacity, directory, policy, false);
 }
 
 calderadb_engine_t* engine_create(size_t hot_capacity, const char* data_dir) {
@@ -76,7 +83,7 @@ document_t* engine_get(calderadb_engine_t* engine, const char* key) {
         __atomic_fetch_add(&engine->stats.cold_hits, 1, __ATOMIC_RELAXED);
         
         size_t doc_size = doc->size_bytes + sizeof(doc_id_t) + sizeof(document_t);
-        if (doc_size <= hot_tier_capacity_bytes(engine->hot)) {
+        if (!doc->expires_at && doc_size <= hot_tier_capacity_bytes(engine->hot)) {
             while (hot_tier_used_bytes(engine->hot) > hot_tier_capacity_bytes(engine->hot) - doc_size) {
                 document_t* evicted = hot_tier_evict_one(engine->hot);
                 if (!evicted) break;
@@ -92,13 +99,7 @@ document_t* engine_get(calderadb_engine_t* engine, const char* key) {
     return doc;
 }
 
-bool engine_set(calderadb_engine_t* engine, const char* key, const uint8_t* value, size_t value_len) {
-    if (!engine || !key || !value) return false;
-    
-    document_t* doc = document_create(key, value, value_len);
-    if (!doc) return false;
-    
-    pthread_rwlock_wrlock(&engine->lock);
+static bool store_locked(calderadb_engine_t* engine, document_t* doc) {
     __atomic_fetch_add(&engine->stats.total_sets, 1, __ATOMIC_RELAXED);
     
     bool ok = cold_tier_append(engine->cold, doc);
@@ -115,8 +116,54 @@ bool engine_set(calderadb_engine_t* engine, const char* key, const uint8_t* valu
             hot_tier_insert(engine->hot, doc);
         }
     }
+    return ok;
+}
+
+bool engine_set(calderadb_engine_t* engine, const char* key, const uint8_t* value, size_t value_len) {
+    if (!engine || !key || !value) return false;
+    document_t* doc = document_create(key, value, value_len);
+    if (!doc) return false;
+
+    pthread_rwlock_wrlock(&engine->lock);
+    bool ok = store_locked(engine, doc);
+    pthread_rwlock_unlock(&engine->lock);
     document_free(doc);
-    
+    return ok;
+}
+
+engine_cas_result_t engine_cas(calderadb_engine_t* engine, const char* key,
+                               const uint8_t* expected, size_t expected_len,
+                               const uint8_t* value, size_t value_len) {
+    if (!engine || !key || !expected || !value) return ENGINE_CAS_ERROR;
+    pthread_rwlock_wrlock(&engine->lock);
+    doc_id_t id = {.data = (char*)key, .len = strlen(key)};
+    document_t* current = hot_tier_get(engine->hot, &id);
+    if (!current) current = cold_tier_read(engine->cold, &id);
+    engine_cas_result_t result = ENGINE_CAS_MISMATCH;
+    if (!current && errno != ENOENT) {
+        result = ENGINE_CAS_ERROR;
+    } else if (current && current->payload.len == expected_len &&
+               memcmp(current->payload.data, expected, expected_len) == 0) {
+        document_t* replacement = document_create(key, value, value_len);
+        result = replacement && store_locked(engine, replacement) ?
+                 ENGINE_CAS_UPDATED : ENGINE_CAS_ERROR;
+        document_free(replacement);
+    }
+    document_free(current);
+    pthread_rwlock_unlock(&engine->lock);
+    return result;
+}
+
+bool engine_expire(calderadb_engine_t* engine, const char* key, uint64_t seconds) {
+    uint64_t now = time(NULL);
+    if (!engine || !key || seconds > UINT64_MAX - now) {
+        errno = EINVAL;
+        return false;
+    }
+    doc_id_t id = {.data = (char*)key, .len = strlen(key)};
+    pthread_rwlock_wrlock(&engine->lock);
+    bool ok = cold_tier_expire(engine->cold, &id, now + seconds);
+    if (ok) hot_tier_remove(engine->hot, &id);
     pthread_rwlock_unlock(&engine->lock);
     return ok;
 }

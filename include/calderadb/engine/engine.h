@@ -28,11 +28,22 @@ typedef struct {
 
 calderadb_engine_t* engine_create(size_t hot_capacity, const char* data_dir);
 calderadb_engine_t* engine_create_with_sync_policy(size_t hot_capacity, const char* data_dir, sync_policy_t sync_policy);
+calderadb_engine_t* engine_open(size_t capacity, const char* directory, sync_policy_t policy, bool promote);
 void engine_destroy(calderadb_engine_t* engine);
 
 // Core operations
 document_t* engine_get(calderadb_engine_t* engine, const char* key);
 bool engine_set(calderadb_engine_t* engine, const char* key, const uint8_t* value, size_t value_len);
+typedef enum {
+    ENGINE_CAS_UPDATED,
+    ENGINE_CAS_MISMATCH,
+    ENGINE_CAS_ERROR
+} engine_cas_result_t;
+
+engine_cas_result_t engine_cas(calderadb_engine_t* engine, const char* key,
+                               const uint8_t* expected, size_t expected_len,
+                               const uint8_t* value, size_t value_len);
+bool engine_expire(calderadb_engine_t* engine, const char* key, uint64_t seconds);
 bool engine_del(calderadb_engine_t* engine, const char* key);
 
 engine_stats_t engine_stats(calderadb_engine_t* engine);

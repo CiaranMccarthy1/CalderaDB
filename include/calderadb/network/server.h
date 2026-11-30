@@ -7,6 +7,9 @@
 #include <stdint.h>
 #include "calderadb/core/types.h"
 
+#define CALDERADB_SCAN_HEADER_LIMIT (4 * 65536 + 32)
+#define CALDERADB_BINARY_LIMIT (1024 * 1024)
+
 /* Opaque type */
 typedef struct tcp_server tcp_server_t;
 
@@ -15,6 +18,8 @@ typedef uint8_t* (*request_handler_fn)(void* ctx, const uint8_t* req, size_t req
 
 /* Create/destroy */
 tcp_server_t* tcp_server_create(int port, int max_connections, request_handler_fn handler, void* ctx);
+/* Token strings must outlive the running server. Configure before starting. */
+void tcp_server_set_tokens(tcp_server_t* server, const char* client, const char* admin);
 void tcp_server_destroy(tcp_server_t* server);
 
 /* Run (blocking) */

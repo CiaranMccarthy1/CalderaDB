@@ -25,6 +25,8 @@ struct tcp_server {
     atomic_bool running;
     request_handler_fn handler;
     void* ctx;
+    const char* client_token;
+    const char* admin_token;
     pthread_cond_t drained;
     const volatile sig_atomic_t* stop_requested;
     int* client_fds;
@@ -100,6 +102,18 @@ tcp_server_t* tcp_server_create(int port, int max_connections, request_handler_f
     setsockopt(server->listen_fd, SOL_SOCKET, SO_NOSIGPIPE, &opt, sizeof(opt));
 #endif
     return server;
+}
+
+void tcp_server_set_tokens(tcp_server_t* server, const char* client, const char* admin) {
+    server->client_token = client;
+    server->admin_token = admin;
+}
+
+static bool token_matches(const char* token, const uint8_t* input, size_t len) {
+    if (!token || strlen(token) != len) return false;
+    unsigned difference = 0;
+    for (size_t i = 0; i < len; i++) difference |= (uint8_t)token[i] ^ input[i];
+    return difference == 0;
 }
 
 void tcp_server_destroy(tcp_server_t* server) {
@@ -190,23 +204,53 @@ static bool send_response(int fd, const uint8_t* data, size_t len) {
     return true;
 }
 
+static bool binary_set_size(const uint8_t* header, size_t len, size_t* size) {
+    const uint8_t* space = memchr(header + 5, ' ', len - 5);
+    if (!space || space == header + 5 || space + 1 == header + len) return false;
+    *size = 0;
+    for (const uint8_t* p = space + 1; p < header + len; p++) {
+        if (*p < '0' || *p > '9') return false;
+        *size = *size * 10 + (*p - '0');
+        if (*size > CALDERADB_BINARY_LIMIT) return false;
+    }
+    return true;
+}
+
 static void* client_thread(void* arg) {
     struct client_args args = *(struct client_args*)arg;
     free(arg);
     int fd = args.fd;
     tcp_server_t* server = args.server;
 
-    uint8_t buffer[4096], input[4096];
+    uint8_t buffer[CALDERADB_SCAN_HEADER_LIMIT], input[4096];
     size_t used = 0;
     bool discard = false;
+    bool authenticated = !server->client_token && !server->admin_token;
+    bool administrator = false;
+    uint8_t* frame = NULL;
+    size_t frame_used = 0;
+    size_t frame_size = 0;
     for (;;) {
         ssize_t n = read(fd, input, sizeof(input));
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         for (ssize_t i = 0; i < n; i++) {
             uint8_t byte = input[i];
+            if (frame) {
+                frame[frame_used++] = byte;
+                if (frame_used == frame_size) {
+                    size_t len = 0;
+                    const uint8_t* response = server->handler(server->ctx, frame, frame_size, &len);
+                    free(frame);
+                    frame = NULL;
+                    if (response && !send_response(fd, response, len)) goto done;
+                }
+                continue;
+            }
             if (byte != '\n') {
-                if (used == sizeof(buffer) - 1 || byte == 0) discard = true;
+                size_t limit = used >= 5 && memcmp(buffer, "SCAN ", 5) == 0 ?
+                               sizeof(buffer) - 1 : 4095;
+                if (used == limit || byte == 0) discard = true;
                 if (!discard) buffer[used++] = byte;
                 continue;
             }
@@ -214,13 +258,57 @@ static void* client_thread(void* arg) {
             static const uint8_t invalid[] = "-ERR invalid request\r\n";
             const uint8_t* response = invalid;
             size_t len = sizeof(invalid) - 1;
-            if (!discard) response = server->handler(server->ctx, buffer, used, &len);
+            if (!discard) {
+                size_t command_len = used;
+                while (command_len && buffer[command_len - 1] == '\r') command_len--;
+                const char* reply = NULL;
+                if (command_len >= 5 && memcmp(buffer, "BSET ", 5) == 0) {
+                    size_t size;
+                    if (!authenticated || !binary_set_size(buffer, command_len, &size)) {
+                        static const uint8_t error[] = "-ERR invalid or unauthorized binary frame\r\n";
+                        send_response(fd, error, sizeof(error) - 1);
+                        goto done;
+                    }
+                    frame_size = command_len + 1 + size;
+                    frame = malloc(frame_size);
+                    if (!frame) goto done;
+                    memcpy(frame, buffer, command_len);
+                    frame[command_len] = '\n';
+                    frame_used = command_len + 1;
+                    used = 0;
+                    if (size) continue;
+                    response = server->handler(server->ctx, frame, frame_size, &len);
+                    free(frame);
+                    frame = NULL;
+                    if (response && !send_response(fd, response, len)) goto done;
+                    continue;
+                }
+                if (command_len >= 5 && memcmp(buffer, "AUTH ", 5) == 0) {
+                    administrator = token_matches(server->admin_token, buffer + 5, command_len - 5);
+                    authenticated = administrator ||
+                        token_matches(server->client_token, buffer + 5, command_len - 5);
+                    reply = authenticated ? "+OK\r\n" : "-ERR authentication failed\r\n";
+                } else if (!authenticated) {
+                    reply = "-ERR authentication required\r\n";
+                } else if (!administrator &&
+                           ((command_len == 7 && memcmp(buffer, "COMPACT", 7) == 0) ||
+                            (command_len == 6 && memcmp(buffer, "BACKUP", 6) == 0))) {
+                    reply = "-ERR admin access required\r\n";
+                }
+                if (reply) {
+                    response = (const uint8_t*)reply;
+                    len = strlen(reply);
+                } else {
+                    response = server->handler(server->ctx, buffer, command_len, &len);
+                }
+            }
             if (response && !send_response(fd, response, len)) goto done;
             used = 0;
             discard = false;
         }
     }
 done:
+    free(frame);
     pthread_mutex_lock(&server->client_mutex);
     close(fd);
     server->client_fds[args.slot] = -1;

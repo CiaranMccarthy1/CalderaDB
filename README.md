@@ -94,6 +94,7 @@ CalderaDB communicates over standard TCP using newline-delimited (`\n`) text com
 | :--- | :--- | :--- | :--- | :--- |
 | **`PING`** | `PING` | `+PONG` | `-ERR <msg>` | Health check / ping server |
 | **`SET`** | `SET <key> <value>` | `+OK` | `-ERR <msg>` | Insert or update document |
+| **`CAS`** | `CAS <key> <expected> <value>` | `+OK` | `-MISMATCH` for a missing key or unequal value | Atomically replace an exact value. Expected text is a single token. |
 | **`GET`** | `GET <key>` | `+<value>` | `-NOT_FOUND` | Retrieve document value by key |
 | **`DEL`** | `DEL <key>` | `+OK` | `-NOT_FOUND` | Remove document from storage |
 | **`STATS`** | `STATS` | `+<stats_string>` | `-ERR <msg>` | Retrieve server and tier metrics |
@@ -219,21 +220,68 @@ Requests are limited to 4095 bytes before LF, including an optional CR.
 the last successful sync, writable status, physical log bytes and live payload
 bytes. Storage failures are logged to standard error.
 
+### Authentication and access
+
+Set `CALDERADB_CLIENT_TOKEN` for data access and `CALDERADB_ADMIN_TOKEN`
+for data access plus online maintenance. Send `AUTH <token>` on each new
+connection before issuing commands. Setting either variable requires authentication.
+With neither variable set, loopback clients can use data commands and online
+maintenance is disabled. Use distinct, high-entropy tokens. For remote access,
+carry the connection through the encrypted tunnel or proxy described above.
+
+### Binary values, expiration and scans
+
+- `BSET <key> <length>\n` takes exactly that many raw bytes immediately
+  after the header. There is no trailing separator. The maximum is 1 MiB.
+  The reply is `+OK\r\n` on success. An invalid or unauthorized binary
+  header closes the connection.
+- `BGET <key>\n` replies with `$<length>\r\n` followed by exactly that many
+  raw bytes, or an ordinary error line.
+- `EXPIRE <key> <seconds>\n` persists an expiration deadline in the disk log.
+  Zero expires immediately. Replacing a key with SET, BSET or successful CAS
+  clears its expiration. Expired keys disappear from reads and scans, and
+  compaction reclaims their records. A log with expiration records requires
+  this version of CalderaDB.
+- `SCAN <limit> <prefix-hex> <after-hex>\n` returns keys in byte order.
+  Use lowercase hex, `-` for the empty prefix or the initial cursor, and a
+  limit of 1–100. The reply starts with `+<count> <more>\r\n`, then one
+  hex-encoded key per line. When `more` is 1, pass the last key as
+  `after-hex` for the next page. Each page reflects the index when scanned.
+
 ### Backup, restore and compaction
 
-1. Stop the server with SIGTERM and wait for it to exit.
-2. Copy the data directory to backup storage while the server is stopped.
-3. To verify a restore, copy the backup into a fresh directory, start CalderaDB
-   against that directory on a separate port, and verify a known value and a
-   known deletion.
+Authenticate with the admin token and send `COMPACT` to reclaim space with
+the server running. Set `CALDERADB_BACKUP_DIR` to an existing, dedicated
+directory and send `BACKUP` to publish a point-in-time `data.flux`. Backup
+refuses to overwrite an existing snapshot. Both commands hold the storage
+lock while copying, so writes and disk reads can pause. Allow room for a
+second copy of the live records.
 
-The record format is compatible with earlier `data.flux` files from the same
-byte order. Backups can include `index.flux`, which is used as the directory
-lock file. Startup rebuilds the index from `data.flux`.
+For offline compaction, stop the server and run
+`bin/calderadb --data-dir /path/to/data --compact`. For an offline backup,
+copy the stopped server's data directory to backup storage. To verify either
+type of backup, restore the copy into a fresh directory, start a separate
+instance, and check a known value and a known deletion. Restore on the same
+byte order. The index is rebuilt from the log.
 
-To reclaim space, stop the service and run
-`bin/calderadb --data-dir /path/to/data --compact`. Keep enough free space for
-a second copy of the live records during compaction.
+### Asynchronous replication and manual promotion
+
+Set `CALDERADB_REPLICA_DIR` on the primary to a dedicated, initially empty
+directory on standby storage. To survive loss of the primary host, place the
+directory on storage reachable without that host and use a filesystem that
+provides shared advisory locks, atomic rename and durable sync. The primary
+publishes a full, synced snapshot on startup and repeats five seconds after
+each attempt. Snapshot copy time can pause writes, and acknowledged mutations
+after the last successful snapshot may be lost. Monitor snapshot age and
+the service log for replication failures.
+
+For failover, fence the old primary so clients cannot continue writing to it.
+Start the standby with `bin/calderadb --data-dir /path/to/replica --promote`
+and the desired authentication settings. Leave `CALDERADB_REPLICA_DIR` unset
+for that command. Promotion marks the directory so replica writers refuse to
+overwrite it, even after the promoted process stops. Subsequent starts can
+omit `--promote`. Redirect clients only after verifying the promoted instance.
+To establish another standby, configure a fresh, empty replica directory.
 
 ### TCP benchmark
 
@@ -302,9 +350,9 @@ make debug
 ### 🔧 Planned (v1.1 scope)
 
 #### Protocol & Feature Additions
-- [ ] `KEYS <prefix>` prefix scanning command
-- [ ] `TTL` / `EXPIRE` background expiration policy
-- [ ] Explicit `COMPACT` administrative TCP command
+- [x] Paginated `SCAN` prefix command
+- [x] Persistent `EXPIRE` with lazy expiration and compaction
+- [x] Authenticated `COMPACT` administrative TCP command
 - [ ] Configuration file loader (`calderadb.conf`)
 
 #### Advanced Storage & Indexing
