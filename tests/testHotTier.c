@@ -14,6 +14,7 @@ void test_hot_tier_insert_and_get() {
     assert(doc != NULL);
     
     assert(hot_tier_insert(tier, doc));
+    document_free(doc);
     assert(hot_tier_doc_count(tier) == 1);
     
     doc_id_t id = {.data = "test_1", .len = 6};
@@ -39,6 +40,7 @@ void test_hot_tier_eviction() {
         document_t* doc = document_create(id, (const uint8_t*)"data", 4);
         assert(doc != NULL);
         assert(hot_tier_insert(tier, doc));
+        document_free(doc);
     }
     
     printf("doc_count=%zu ", hot_tier_doc_count(tier));

@@ -18,10 +18,13 @@ void test_eviction_lru_order() {
     
     assert(hot_tier_insert(tier, doc0));
     doc0->last_accessed = 100;
+    document_free(doc0);
     assert(hot_tier_insert(tier, doc1));
     doc1->last_accessed = 200;
+    document_free(doc1);
     assert(hot_tier_insert(tier, doc2));
     doc2->last_accessed = 300;
+    document_free(doc2);
     
     // Access doc_0 to make it recently used
     doc_id_t id0 = doc_id_from_string("doc_0");
@@ -53,13 +56,13 @@ void test_eviction_capacity_limit() {
     
     document_t* doc1 = document_create("doc_cap1", (const uint8_t*)"data", 4);
     assert(hot_tier_insert(tier, doc1));
+    document_free(doc1);
     
     document_t* doc2 = document_create("doc_cap2", (const uint8_t*)"data_very_large_to_force_eviction", 33);
     
     // Insertion might succeed or fail if doc2 is larger than tier capacity
-    if (!hot_tier_insert(tier, doc2)) {
-        document_free(doc2);
-    }
+    hot_tier_insert(tier, doc2);
+    document_free(doc2);
     
     assert(hot_tier_doc_count(tier) <= 1);
     
