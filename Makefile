@@ -58,7 +58,7 @@ $(BIN_DIR)/bench%: $(BUILD_DIR)/bench/bench%.o $(LIB_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
 test: directories $(TEST_BINS)
-	@for t in $(TEST_BINS); do echo "Running $$t"; ./$$t; done
+	@for t in $(abspath $(TEST_BINS)); do echo "Running $$t"; "$$t" || exit 1; done
 
 bench: directories $(BENCH_BINS)
 	@for b in $(BENCH_BINS); do echo "Running $$b"; ./$$b; done

@@ -2,6 +2,7 @@
 #define CALDERADB_SERVER_H
 
 #include <stdbool.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "calderadb/core/types.h"
@@ -18,6 +19,8 @@ void tcp_server_destroy(tcp_server_t* server);
 
 /* Run (blocking) */
 void tcp_server_run(tcp_server_t* server);
+
+void tcp_server_run_until(tcp_server_t* server, const volatile sig_atomic_t* stop);
 
 /* Stop */
 void tcp_server_stop(tcp_server_t* server);

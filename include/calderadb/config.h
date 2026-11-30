@@ -18,6 +18,7 @@ typedef struct {
 typedef calderadb_config_t config_t;
 
 void config_init_default(calderadb_config_t* cfg);
+bool config_parse_number(const char* text, int max, int* result);
 bool config_load(const char* filename, calderadb_config_t* cfg);
 sync_policy_t config_parse_sync_policy(const char* str);
 const char* config_sync_policy_to_string(sync_policy_t policy);

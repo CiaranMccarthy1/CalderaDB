@@ -11,14 +11,14 @@
 #include <unistd.h>
 #include <string.h>
 #include <time.h>
+#include <errno.h>
 #include "calderadb/calderadb.h"
 
-static volatile int running = 1;
+static volatile sig_atomic_t stop_requested;
 
 void signal_handler(int sig) {
     (void)sig;
-    printf("\nShutting down CalderaDB...\n");
-    running = 0;
+    stop_requested = 1;
 }
 
 /* Thread-local buffer for responses to avoid malloc/free since server doesn't free */
@@ -34,7 +34,8 @@ uint8_t* request_handler(void* ctx, const uint8_t* req, size_t req_len, size_t* 
     cmd_buf[copy_len] = '\0';
 
     // Strip trailing \r\n
-    for (int i = copy_len - 1; i >= 0; i--) {
+    for (size_t i = copy_len; i > 0; ) {
+        --i;
         if (cmd_buf[i] == '\r' || cmd_buf[i] == '\n') {
             cmd_buf[i] = '\0';
         } else {
@@ -42,7 +43,7 @@ uint8_t* request_handler(void* ctx, const uint8_t* req, size_t req_len, size_t* 
         }
     }
 
-    if (strncmp(cmd_buf, "PING", 4) == 0) {
+    if (strcmp(cmd_buf, "PING") == 0) {
         snprintf(resp_buf, sizeof(resp_buf), "+PONG\r\n");
     } else if (strncmp(cmd_buf, "SET ", 4) == 0) {
         char* key = cmd_buf + 4;
@@ -65,16 +66,21 @@ uint8_t* request_handler(void* ctx, const uint8_t* req, size_t req_len, size_t* 
             snprintf(resp_buf, sizeof(resp_buf), "+%.*s\r\n", (int)doc->payload.len, doc->payload.data);
             document_free(doc);
         } else {
-            snprintf(resp_buf, sizeof(resp_buf), "-NOT_FOUND\r\n");
+            snprintf(resp_buf, sizeof(resp_buf), "%s", errno == ENOENT ?
+                     "-NOT_FOUND\r\n" : "-ERR storage failure\r\n");
         }
     } else if (strncmp(cmd_buf, "DEL ", 4) == 0) {
         char* key = cmd_buf + 4;
         if (engine_del(engine, key)) {
             snprintf(resp_buf, sizeof(resp_buf), "+OK\r\n");
         } else {
-            snprintf(resp_buf, sizeof(resp_buf), "-NOT_FOUND\r\n");
+            snprintf(resp_buf, sizeof(resp_buf), "%s", errno == ENOENT ?
+                     "-NOT_FOUND\r\n" : "-ERR storage failure\r\n");
         }
-    } else if (strncmp(cmd_buf, "STATS", 5) == 0) {
+    } else if (strcmp(cmd_buf, "READY") == 0) {
+        snprintf(resp_buf, sizeof(resp_buf), "%s", cold_tier_healthy(engine_cold_tier(engine)) ?
+                 "+READY\r\n" : "-ERR storage unhealthy\r\n");
+    } else if (strcmp(cmd_buf, "STATS") == 0) {
         engine_stats_t s = engine_stats(engine);
         hot_tier_t* hot = engine_hot_tier(engine);
         cold_tier_t* cold = engine_cold_tier(engine);
@@ -85,11 +91,12 @@ uint8_t* request_handler(void* ctx, const uint8_t* req, size_t req_len, size_t* 
         uint64_t last_sync = cold_tier_last_sync_time(cold);
         
         snprintf(resp_buf, sizeof(resp_buf), 
-            "+gets:%zu sets:%zu dels:%zu hot_hits:%zu cold_hits:%zu misses:%zu hot_docs:%zu hot_bytes:%zu cold_docs:%zu cold_bytes:%zu sync_policy:%s unsynced_bytes:%lu last_sync:%lu\r\n",
+            "+gets:%zu sets:%zu dels:%zu hot_hits:%zu cold_hits:%zu misses:%zu hot_docs:%zu hot_bytes:%zu cold_docs:%zu cold_bytes:%zu sync_policy:%s unsynced_bytes:%lu last_sync:%lu log_bytes:%llu writable:%d\r\n",
             s.total_gets, s.total_sets, s.total_dels, s.hot_hits, s.cold_hits, s.misses,
             hot_tier_doc_count(hot), hot_tier_used_bytes(hot),
             cold_tier_doc_count(cold), cold_tier_total_bytes(cold),
-            pol_str, (unsigned long)unsynced, (unsigned long)last_sync);
+            pol_str, (unsigned long)unsynced, (unsigned long)last_sync,
+            (unsigned long long)cold_tier_log_bytes(cold), cold_tier_healthy(cold));
     } else {
         snprintf(resp_buf, sizeof(resp_buf), "-ERR unknown command\r\n");
     }
@@ -102,10 +109,11 @@ static void print_usage(const char* prog) {
     printf("Usage: %s [options]\n", prog);
     printf("Options:\n");
     printf("  --port <port>                 TCP port for incoming client connections (default: 9090)\n");
-    printf("  --data-dir <path>             Filesystem directory for cold tier storage (default: /tmp/calderadb)\n");
+    printf("  --data-dir <path>             Filesystem directory for cold tier storage (default: ./calderadb-data)\n");
     printf("  --hot-capacity <MB>           Maximum RAM capacity allocated for hot tier (in MB) (default: 1024)\n");
     printf("  --sync-policy <always|everysec|no>  Durability sync policy for cold tier (default: everysec)\n");
     printf("  --sync-policy=<val>           Durability sync policy for cold tier\n");
+    printf("  --compact                     Compact the data directory and exit\n");
     printf("  --config <path>               Load configuration file\n");
     printf("  --help, -h                    Show this help message\n");
 }
@@ -120,26 +128,44 @@ int main(int argc, char** argv) {
     calderadb_config_t config;
     config_init_default(&config);
     
+    bool compact = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
             return 0;
         } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
-            config_load(argv[++i], &config);
+            if (!config_load(argv[++i], &config)) goto invalid;
+        } else if (strcmp(argv[i], "--compact") == 0) {
+            compact = true;
         } else if (strcmp(argv[i], "--data-dir") == 0 && i + 1 < argc) {
-            strncpy(config.data_dir, argv[++i], sizeof(config.data_dir) - 1);
-            config.data_dir[sizeof(config.data_dir) - 1] = '\0';
+            if (strlen(argv[++i]) >= sizeof(config.data_dir)) goto invalid;
+            strcpy(config.data_dir, argv[i]);
         } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
-            config.port = atoi(argv[++i]);
+            if (!config_parse_number(argv[++i], 65535, &config.port)) goto invalid;
         } else if (strcmp(argv[i], "--hot-capacity") == 0 && i + 1 < argc) {
-            config.hot_capacity_bytes = (size_t)atoi(argv[++i]) * 1024 * 1024;
+            int mb;
+            if (!config_parse_number(argv[++i], 1048576, &mb) ||
+                (size_t)mb > SIZE_MAX / (1024 * 1024)) goto invalid;
+            config.hot_capacity_bytes = (size_t)mb * 1024 * 1024;
         } else if (strcmp(argv[i], "--sync-policy") == 0 && i + 1 < argc) {
             config.sync_policy = config_parse_sync_policy(argv[++i]);
         } else if (strncmp(argv[i], "--sync-policy=", 14) == 0) {
             config.sync_policy = config_parse_sync_policy(argv[i] + 14);
+        } else {
+            goto invalid;
         }
     }
     
+    if (config.sync_policy == (sync_policy_t)-1) goto invalid;
+    if (compact) {
+        cold_tier_t* tier = cold_tier_create(config.data_dir, SYNC_ALWAYS);
+        if (!tier) return 1;
+        bool ok = cold_tier_compact(tier);
+        cold_tier_destroy(tier);
+        if (!ok) fprintf(stderr, "Compaction failed\n");
+        return ok ? 0 : 1;
+    }
+
     printf("Data directory: %s\n", config.data_dir);
     printf("Port: %d\n", config.port);
     printf("Hot tier capacity: %zu MB\n", config.hot_capacity_bytes / (1024 * 1024));
@@ -163,7 +189,7 @@ int main(int argc, char** argv) {
     printf("Press Ctrl+C to stop\n");
     
     /* Run server (blocking) */
-    tcp_server_run(server);
+    tcp_server_run_until(server, &stop_requested);
     
     /* Cleanup */
     tcp_server_destroy(server);
@@ -171,4 +197,7 @@ int main(int argc, char** argv) {
     
     printf("Shutdown complete.\n");
     return 0;
+invalid:
+    fprintf(stderr, "Invalid configuration or command-line option\n");
+    return 1;
 }

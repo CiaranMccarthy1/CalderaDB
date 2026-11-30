@@ -36,4 +36,7 @@ uint64_t cold_tier_last_sync_time(const cold_tier_t* tier);
 /* Recovery */
 bool cold_tier_recover(cold_tier_t* tier);
 
+bool cold_tier_healthy(const cold_tier_t* tier);
+uint64_t cold_tier_log_bytes(const cold_tier_t* tier);
+
 #endif /* CALDERADB_COLD_TIER_H */

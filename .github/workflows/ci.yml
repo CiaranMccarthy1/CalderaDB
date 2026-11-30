@@ -1,0 +1,19 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        sanitizer: [none, 'address,undefined', thread]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test
+        shell: bash
+        run: |
+          flags='-Wall -Wextra -std=c11 -O1 -g -D_GNU_SOURCE'
+          if [[ '${{ matrix.sanitizer }}' != none ]]; then
+            flags="$flags -fsanitize=${{ matrix.sanitizer }} -fno-omit-frame-pointer"
+          fi
+          make all test CFLAGS="$flags"
+          python3 tests/testServer.py

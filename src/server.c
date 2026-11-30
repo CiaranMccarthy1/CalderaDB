@@ -7,7 +7,7 @@
 
 #include "calderadb/network/server.h"
 #include <sys/socket.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -25,7 +25,8 @@ struct tcp_server {
     atomic_bool running;
     request_handler_fn handler;
     void* ctx;
-    pthread_t accept_thread;
+    pthread_cond_t drained;
+    const volatile sig_atomic_t* stop_requested;
     int* client_fds;
     size_t client_count;
     pthread_mutex_t client_mutex;
@@ -36,11 +37,12 @@ static void* client_thread(void* arg);
 
 struct client_args {
     int fd;
-    request_handler_fn handler;
-    void* ctx;
+    tcp_server_t* server;
+    int slot;
 };
 
 tcp_server_t* tcp_server_create(int port, int max_connections, request_handler_fn handler, void* ctx) {
+    if (max_connections <= 0 || !handler) return NULL;
     tcp_server_t* server = calloc(1, sizeof(tcp_server_t));
     if (!server) return NULL;
     
@@ -50,7 +52,7 @@ tcp_server_t* tcp_server_create(int port, int max_connections, request_handler_f
     server->ctx = ctx;
     server->running = false;
     
-    pthread_mutex_init(&server->client_mutex, NULL);
+
     
     server->client_fds = calloc(max_connections, sizeof(int));
     if (!server->client_fds) {
@@ -73,7 +75,7 @@ tcp_server_t* tcp_server_create(int port, int max_connections, request_handler_f
     /* Bind */
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(port);
     
     if (bind(server->listen_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
@@ -91,6 +93,12 @@ tcp_server_t* tcp_server_create(int port, int max_connections, request_handler_f
         return NULL;
     }
     
+    for (int i = 0; i < max_connections; i++) server->client_fds[i] = -1;
+    pthread_mutex_init(&server->client_mutex, NULL);
+    pthread_cond_init(&server->drained, NULL);
+#ifdef SO_NOSIGPIPE
+    setsockopt(server->listen_fd, SOL_SOCKET, SO_NOSIGPIPE, &opt, sizeof(opt));
+#endif
     return server;
 }
 
@@ -98,6 +106,7 @@ void tcp_server_destroy(tcp_server_t* server) {
     if (!server) return;
     
     tcp_server_stop(server);
+    pthread_cond_destroy(&server->drained);
     pthread_mutex_destroy(&server->client_mutex);
     close(server->listen_fd);
     free(server->client_fds);
@@ -105,100 +114,126 @@ void tcp_server_destroy(tcp_server_t* server) {
 }
 
 void tcp_server_run(tcp_server_t* server) {
+    tcp_server_run_until(server, NULL);
+}
+
+void tcp_server_run_until(tcp_server_t* server, const volatile sig_atomic_t* stop) {
     if (!server) return;
-    
+    server->stop_requested = stop;
     server->running = true;
-    pthread_create(&server->accept_thread, NULL, accept_loop, server);
-    pthread_join(server->accept_thread, NULL);
+    accept_loop(server);
+    tcp_server_stop(server);
+    pthread_mutex_lock(&server->client_mutex);
+    while (server->client_count)
+        pthread_cond_wait(&server->drained, &server->client_mutex);
+    pthread_mutex_unlock(&server->client_mutex);
 }
 
 void tcp_server_stop(tcp_server_t* server) {
     if (!server) return;
     server->running = false;
-    /* Force accept thread to exit */
-    pthread_cancel(server->accept_thread);
+    pthread_mutex_lock(&server->client_mutex);
+    for (int i = 0; i < server->max_connections; i++) {
+        if (server->client_fds[i] >= 0) shutdown(server->client_fds[i], SHUT_RDWR);
+    }
+    pthread_mutex_unlock(&server->client_mutex);
 }
 
 static void* accept_loop(void* arg) {
-    tcp_server_t* server = (tcp_server_t*)arg;
-    struct sockaddr_in client_addr;
-    socklen_t client_len = sizeof(client_addr);
-    
-    while (server->running) {
-        /* Non-blocking check with select */
-        fd_set readfds;
-        FD_ZERO(&readfds);
-        FD_SET(server->listen_fd, &readfds);
-        
-        struct timeval timeout = {0, 100000}; /* 100ms */
-        int ret = select(server->listen_fd + 1, &readfds, NULL, NULL, &timeout);
-        
-        if (ret < 0) {
-            if (errno == EINTR) continue;
-            break;
+    tcp_server_t* server = arg;
+    struct pollfd listener = { .fd = server->listen_fd, .events = POLLIN };
+    while (server->running && !(server->stop_requested && *server->stop_requested)) {
+        int ready = poll(&listener, 1, 100);
+        if (ready < 0 && errno != EINTR) break;
+        if (ready <= 0) continue;
+        if (!(listener.revents & POLLIN)) break;
+
+        int fd = accept(server->listen_fd, NULL, NULL);
+        if (fd < 0) continue;
+
+        pthread_mutex_lock(&server->client_mutex);
+        int slot = 0;
+        while (slot < server->max_connections && server->client_fds[slot] >= 0) slot++;
+        if (server->running && slot < server->max_connections) {
+            struct client_args* args = malloc(sizeof(*args));
+            if (args) {
+                *args = (struct client_args){fd, server, slot};
+                pthread_t thread;
+                if (pthread_create(&thread, NULL, client_thread, args) == 0) {
+                    server->client_fds[slot] = fd;
+                    server->client_count++;
+                    pthread_detach(thread);
+                    fd = -1;
+                } else {
+                    free(args);
+                }
+            }
         }
-        if (ret == 0) continue;
-        
-        int client_fd = accept(server->listen_fd, (struct sockaddr*)&client_addr, &client_len);
-        if (client_fd < 0) continue;
-        
-        /* Handle client connection with detached thread */
-        pthread_t thread;
-        struct client_args* args = malloc(sizeof(struct client_args));
-        args->fd = client_fd;
-        args->handler = server->handler;
-        args->ctx = server->ctx;
-        
-        pthread_create(&thread, NULL, client_thread, args);
-        pthread_detach(thread);
+        pthread_mutex_unlock(&server->client_mutex);
+        if (fd >= 0) close(fd);
     }
-    
     return NULL;
 }
 
-static void* client_thread(void* arg) {
-    struct client_args* args = (struct client_args*)arg;
-    int fd = args->fd;
-    request_handler_fn handler = args->handler;
-    void* ctx = args->ctx;
-    free(args);
-
-    if (!handler) {
-        close(fd);
-        return NULL;
+static bool send_response(int fd, const uint8_t* data, size_t len) {
+    while (len) {
+#ifdef MSG_NOSIGNAL
+        ssize_t n = send(fd, data, len, MSG_NOSIGNAL);
+#else
+        ssize_t n = send(fd, data, len, 0);
+#endif
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        data += n;
+        len -= n;
     }
-    
-    uint8_t buffer[4096];
-    size_t buf_len = 0;
-    
-    while (1) {
-        ssize_t n = read(fd, buffer + buf_len, sizeof(buffer) - buf_len);
+    return true;
+}
+
+static void* client_thread(void* arg) {
+    struct client_args args = *(struct client_args*)arg;
+    free(arg);
+    int fd = args.fd;
+    tcp_server_t* server = args.server;
+
+    uint8_t buffer[4096], input[4096];
+    size_t used = 0;
+    bool discard = false;
+    for (;;) {
+        ssize_t n = read(fd, input, sizeof(input));
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
-        buf_len += n;
-        
-        while (1) {
-            uint8_t* newline = memchr(buffer, '\n', buf_len);
-            if (!newline) {
-                if (buf_len == sizeof(buffer)) {
-                    buf_len = 0;
-                }
-                break;
+        for (ssize_t i = 0; i < n; i++) {
+            uint8_t byte = input[i];
+            if (byte != '\n') {
+                if (used == sizeof(buffer) - 1 || byte == 0) discard = true;
+                if (!discard) buffer[used++] = byte;
+                continue;
             }
-            size_t cmd_len = (newline - buffer) + 1;
-            size_t resp_len = 0;
-            uint8_t* response = handler(ctx, buffer, cmd_len, &resp_len);
-            if (response && resp_len > 0) {
-                write(fd, response, resp_len);
-            }
-            memmove(buffer, buffer + cmd_len, buf_len - cmd_len);
-            buf_len -= cmd_len;
+
+            static const uint8_t invalid[] = "-ERR invalid request\r\n";
+            const uint8_t* response = invalid;
+            size_t len = sizeof(invalid) - 1;
+            if (!discard) response = server->handler(server->ctx, buffer, used, &len);
+            if (response && !send_response(fd, response, len)) goto done;
+            used = 0;
+            discard = false;
         }
     }
+done:
+    pthread_mutex_lock(&server->client_mutex);
     close(fd);
+    server->client_fds[args.slot] = -1;
+    server->client_count--;
+    pthread_cond_signal(&server->drained);
+    pthread_mutex_unlock(&server->client_mutex);
     return NULL;
 }
 
 int tcp_server_connections(tcp_server_t* server) {
     if (!server) return 0;
-    return (int)server->client_count;
+    pthread_mutex_lock(&server->client_mutex);
+    int count = server->client_count;
+    pthread_mutex_unlock(&server->client_mutex);
+    return count;
 }

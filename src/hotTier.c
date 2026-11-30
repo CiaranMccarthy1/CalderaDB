@@ -5,13 +5,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <time.h>
 
 struct hot_tier {
     hashtable_t* documents;
-    size_t used_bytes;
+    _Atomic size_t used_bytes;
     size_t capacity_bytes;
-    size_t doc_count;
+    _Atomic size_t doc_count;
     document_t* lru_head; // MRU
     document_t* lru_tail; // LRU (victim)
     pthread_rwlock_t ht_lock;

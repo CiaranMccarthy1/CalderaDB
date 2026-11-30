@@ -46,7 +46,7 @@ void engine_destroy(calderadb_engine_t* engine) {
 document_t* engine_get(calderadb_engine_t* engine, const char* key) {
     if (!engine || !key) return NULL;
     
-    doc_id_t doc_id = doc_id_from_string(key);
+    doc_id_t doc_id = {.data = (char*)key, .len = strlen(key)};
     
     // Fast path: try hot tier under read lock
     pthread_rwlock_rdlock(&engine->lock);
@@ -56,7 +56,6 @@ document_t* engine_get(calderadb_engine_t* engine, const char* key) {
     if (doc) {
         __atomic_fetch_add(&engine->stats.hot_hits, 1, __ATOMIC_RELAXED);
         pthread_rwlock_unlock(&engine->lock);
-        doc_id_free(&doc_id);
         return doc;
     }
     pthread_rwlock_unlock(&engine->lock);
@@ -69,7 +68,6 @@ document_t* engine_get(calderadb_engine_t* engine, const char* key) {
     if (doc) {
         __atomic_fetch_add(&engine->stats.hot_hits, 1, __ATOMIC_RELAXED);
         pthread_rwlock_unlock(&engine->lock);
-        doc_id_free(&doc_id);
         return doc;
     }
     
@@ -77,21 +75,20 @@ document_t* engine_get(calderadb_engine_t* engine, const char* key) {
     if (doc) {
         __atomic_fetch_add(&engine->stats.cold_hits, 1, __ATOMIC_RELAXED);
         
-        // Promote to hot
         size_t doc_size = doc->size_bytes + sizeof(doc_id_t) + sizeof(document_t);
-        while (hot_tier_used_bytes(engine->hot) + doc_size > hot_tier_capacity_bytes(engine->hot)) {
-            document_t* evicted = hot_tier_evict_one(engine->hot);
-            if (!evicted) break;
-            cold_tier_append(engine->cold, evicted);
-            document_free(evicted);
+        if (doc_size <= hot_tier_capacity_bytes(engine->hot)) {
+            while (hot_tier_used_bytes(engine->hot) > hot_tier_capacity_bytes(engine->hot) - doc_size) {
+                document_t* evicted = hot_tier_evict_one(engine->hot);
+                if (!evicted) break;
+                document_free(evicted);
+            }
+            hot_tier_insert(engine->hot, doc);
         }
-        hot_tier_insert(engine->hot, doc);
     } else {
         __atomic_fetch_add(&engine->stats.misses, 1, __ATOMIC_RELAXED);
     }
     
     pthread_rwlock_unlock(&engine->lock);
-    doc_id_free(&doc_id);
     return doc;
 }
 
@@ -104,24 +101,19 @@ bool engine_set(calderadb_engine_t* engine, const char* key, const uint8_t* valu
     pthread_rwlock_wrlock(&engine->lock);
     __atomic_fetch_add(&engine->stats.total_sets, 1, __ATOMIC_RELAXED);
     
-    // Invalidate stale entry in cold tier if key is being updated
-    doc_id_t doc_id = doc_id_from_string(key);
-    cold_tier_mark_deleted(engine->cold, &doc_id);
-    doc_id_free(&doc_id);
-    
-    size_t doc_size = doc->size_bytes + sizeof(doc_id_t) + sizeof(document_t);
-    while (hot_tier_used_bytes(engine->hot) + doc_size > hot_tier_capacity_bytes(engine->hot)) {
-        document_t* evicted = hot_tier_evict_one(engine->hot);
-        if (!evicted) break;
-        cold_tier_append(engine->cold, evicted);
-        document_free(evicted);
-    }
-    
-    bool ok = hot_tier_insert(engine->hot, doc);
-    if (!ok) {
-        //fallback directly to cold tier if hot tier cannot accept doc
-        doc->location = TIER_COLD;
-        ok = cold_tier_append(engine->cold, doc);
+    bool ok = cold_tier_append(engine->cold, doc);
+    if (ok) {
+        hot_tier_remove(engine->hot, &doc->id);
+        size_t capacity = hot_tier_capacity_bytes(engine->hot);
+        size_t doc_size = doc->size_bytes + sizeof(doc_id_t) + sizeof(document_t);
+        if (doc_size <= capacity) {
+            while (hot_tier_used_bytes(engine->hot) > capacity - doc_size) {
+                document_t* evicted = hot_tier_evict_one(engine->hot);
+                if (!evicted) break;
+                document_free(evicted);
+            }
+            hot_tier_insert(engine->hot, doc);
+        }
     }
     document_free(doc);
     
@@ -132,25 +124,14 @@ bool engine_set(calderadb_engine_t* engine, const char* key, const uint8_t* valu
 bool engine_del(calderadb_engine_t* engine, const char* key) {
     if (!engine || !key) return false;
     
-    doc_id_t doc_id = doc_id_from_string(key);
+    doc_id_t doc_id = {.data = (char*)key, .len = strlen(key)};
     pthread_rwlock_wrlock(&engine->lock);
     __atomic_fetch_add(&engine->stats.total_dels, 1, __ATOMIC_RELAXED);
     
-    bool removed = false;
-    
-    document_t* doc = hot_tier_get(engine->hot, &doc_id);
-    if (doc) {
-        hot_tier_remove(engine->hot, &doc_id);
-        document_free(doc);
-        removed = true;
-    }
-    
-    if (cold_tier_mark_deleted(engine->cold, &doc_id)) {
-        removed = true;
-    }
-    
+    bool removed = cold_tier_mark_deleted(engine->cold, &doc_id);
+    if (removed) hot_tier_remove(engine->hot, &doc_id);
+
     pthread_rwlock_unlock(&engine->lock);
-    doc_id_free(&doc_id);
     return removed;
 }
 
@@ -158,7 +139,12 @@ engine_stats_t engine_stats(calderadb_engine_t* engine) {
     engine_stats_t s = {0};
     if (engine) {
         pthread_rwlock_rdlock(&engine->lock);
-        s = engine->stats;
+        s.total_gets = __atomic_load_n(&engine->stats.total_gets, __ATOMIC_RELAXED);
+        s.total_sets = __atomic_load_n(&engine->stats.total_sets, __ATOMIC_RELAXED);
+        s.total_dels = __atomic_load_n(&engine->stats.total_dels, __ATOMIC_RELAXED);
+        s.hot_hits = __atomic_load_n(&engine->stats.hot_hits, __ATOMIC_RELAXED);
+        s.cold_hits = __atomic_load_n(&engine->stats.cold_hits, __ATOMIC_RELAXED);
+        s.misses = __atomic_load_n(&engine->stats.misses, __ATOMIC_RELAXED);
         pthread_rwlock_unlock(&engine->lock);
     }
     return s;

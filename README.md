@@ -42,8 +42,8 @@ CalderaDB provides high throughput and low-latency key-value/document operations
 ```
 
 ### Component Details
-1. **TCP Server:** Non-blocking connection management handling concurrent client requests and dispatching them to the storage coordinator.
-2. **Storage Engine:** Routes `GET`, `SET`, and `DEL` operations between tiers. When the hot tier reaches its capacity threshold, the engine evicts cold documents to disk.
+1. **TCP Server:** Bounded connection workers handling concurrent client requests and dispatching them to the storage coordinator.
+2. **Storage Engine:** Routes `GET`, `SET`, and `DEL` operations between tiers. The engine records mutations in the disk log and evicts cached copies when the hot tier fills.
 3. **Hot Tier:** Memory-resident store utilizing an open-addressed/chained hash table with automatic 2x resizing at 75% load factor and millisecond-accurate access tracking.
 4. **Cold Tier:** Append-only log storage (`data.flux`) alongside an in-memory index. Write operations append binary records with trailing checksums; deletes are marked via tombstone index updates.
 
@@ -94,8 +94,8 @@ CalderaDB communicates over standard TCP using newline-delimited (`\n`) text com
 | :--- | :--- | :--- | :--- | :--- |
 | **`PING`** | `PING` | `+PONG` | `-ERR <msg>` | Health check / ping server |
 | **`SET`** | `SET <key> <value>` | `+OK` | `-ERR <msg>` | Insert or update document |
-| **`GET`** | `GET <key>` | `+<value>` | `$-1` (not found) | Retrieve document value by key |
-| **`DEL`** | `DEL <key>` | `+OK` | `-ERR NOT_FOUND` | Remove document from storage |
+| **`GET`** | `GET <key>` | `+<value>` | `-NOT_FOUND` | Retrieve document value by key |
+| **`DEL`** | `DEL <key>` | `+OK` | `-NOT_FOUND` | Remove document from storage |
 | **`STATS`** | `STATS` | `+<stats_string>` | `-ERR <msg>` | Retrieve server and tier metrics |
 
 ---
@@ -177,7 +177,7 @@ CalderaDB can be configured via CLI flags, configuration files, or default envir
 | Option | Default Value | Description |
 | :--- | :--- | :--- |
 | `--port <port>` | `9090` | TCP port for incoming client connections |
-| `--data-dir <path>` | `/tmp/calderadb` | Filesystem directory for cold tier storage files |
+| `--data-dir <path>` | `./calderadb-data` | Filesystem directory for cold tier storage files |
 | `--hot-capacity <MB>` | `1024` | Maximum RAM capacity allocated for hot tier (in MB) |
 | `--sync-policy <policy>` | `everysec` | Durability policy for cold tier (`always`, `everysec`, `no`) |
 | `--config <path>` | — | Path to configuration file |
@@ -188,9 +188,9 @@ Users can configure the fsync policy for disk writes to balance durability and w
 
 | Policy | Behavior | Durability Guarantee | Use Case |
 | :--- | :--- | :--- | :--- |
-| **`always`** | `fdatasync()` after every cold-tier append | Zero data loss; guaranteed durable on disk immediately | Mission-critical data, financial transactions |
-| **`everysec`** *(default)* | Background thread issues `fdatasync()` once per second | Near-zero loss (at most 1 second of cold writes lost on crash) | Recommended default; optimal performance/safety balance |
-| **`no`** | Never calls `fdatasync()`; relies on OS page cache flushes | High throughput; uncommitted trailing records pruned during crash recovery | Ephemeral caches, bulk loading, high ingestion workloads |
+| **`always`** | `fdatasync()` before acknowledging each mutation | Acknowledged mutations are synced to storage | Mission-critical data, financial transactions |
+| **`everysec`** *(default)* | Background thread issues `fdatasync()` once per second | Acknowledged mutations since the last successful sync may be lost | Recommended default; optimal performance/safety balance |
+| **`no`** | Relies on OS flushes during operation and syncs at clean close | High throughput; uncommitted trailing records pruned during crash recovery | Ephemeral caches, bulk loading, high ingestion workloads |
 
 ### Starting the Server
 
@@ -207,39 +207,52 @@ Users can configure the fsync policy for disk writes to balance durability and w
 
 ---
 
-## Performance & Benchmarks
+## Operating a single instance
 
-Measured on modern Linux x86_64 hardware with release flags (`-O2`):
+Use an explicitly provisioned directory on persistent local storage with
+`--data-dir`. The server listens on IPv4 loopback and admits up to 128
+connections. For remote clients, keep the listener on loopback and use an
+authenticated, encrypted proxy or tunnel.
 
-### 1. Operation Latency (`bin/benchLatency` - 10,000 documents in Hot Tier)
+Requests are limited to 4095 bytes before LF, including an optional CR.
+`PING` checks the listener. Use `READY` for write readiness and `STATS` for
+the last successful sync, writable status, physical log bytes and live payload
+bytes. Storage failures are logged to standard error.
 
-| Operation | Throughput | p50 Latency | p95 Latency | p99 Latency | Max Latency |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Sequential Insert** | ~2,536,532 ops/sec | — | — | — | — |
-| **Sequential Read** | ~6,615,642 ops/sec | 0.115 μs | 0.214 μs | 0.342 μs | 4.161 μs |
-| **Random Read** | ~3,662,741 ops/sec | 0.217 μs | 0.321 μs | 0.473 μs | 11.109 μs |
+### Backup, restore and compaction
 
-### 2. Tier Spillover Throughput (`bin/benchThroughput` - 650,000 documents, 128MB RAM boundary)
+1. Stop the server with SIGTERM and wait for it to exit.
+2. Copy the data directory to backup storage while the server is stopped.
+3. To verify a restore, copy the backup into a fresh directory, start CalderaDB
+   against that directory on a separate port, and verify a known value and a
+   known deletion.
 
-| Metric | Measured Value | Description |
-| :--- | :--- | :--- |
-| **Bulk Insert Throughput** | ~1,343,915 ops/sec | 650,000 documents inserted in 483.66 ms |
-| **Random Read Throughput** | ~820,288 ops/sec | 650,000 reads executed across hot + cold tiers |
-| **Hot Tier Hit Rate** | **90.60%** (588,930 reads) | Satisfied directly in RAM at sub-microsecond latency |
-| **Cold Tier Hit Rate** | **9.40%** (61,070 reads) | Retrieved from append-only disk log |
+The record format is compatible with earlier `data.flux` files from the same
+byte order. Backups can include `index.flux`, which is used as the directory
+lock file. Startup rebuilds the index from `data.flux`.
 
-### 3. Concurrent Throughput (`bin/benchConcurrency` — 650,000 docs, 50,000 ops/thread, 128 MB hot tier)
+To reclaim space, stop the service and run
+`bin/calderadb --data-dir /path/to/data --compact`. Keep enough free space for
+a second copy of the live records during compaction.
 
-Four scenarios measure aggregate and per-thread throughput under realistic contention patterns using `pthread_barrier_t` for synchronized start.
+### TCP benchmark
 
-| Scenario | Total Threads | Wall Time | Aggregate ops/sec | Per-thread avg | p50 | p99 | Max |
-| :--- | :---: | :--- | :--- | :--- | :--- | :--- | :--- |
-| **16 readers, 0 writers** | 16 | 369.93 ms | 2,162,553 | 135,160 ops/sec | 1.23 μs | 26.89 μs | 14,879.59 μs |
-| **8 readers, 1 writer** | 9 | 233.76 ms | 1,925,050 | 213,894 ops/sec | 1.17 μs | 11.53 μs | 177,311.12 μs |
-| **4 readers, 4 writers** | 8 | 380.60 ms | 1,050,984 | 131,373 ops/sec | 1.64 μs | 17.38 μs | 87,022.34 μs |
-| **0 readers, 8 writers** | 8 | 571.23 ms | 700,237 | 87,530 ops/sec | 3.38 μs | 73.97 μs | 6,012.06 μs |
+Run `make` followed by `python3 bench/benchTCP.py`. The benchmark uses one
+loopback client, 3,000 1 KiB values and a 1 MiB hot tier. These are local
+measurements on the development filesystem.
+
+| Policy | Operation | Ops/s | p95 | p99 |
+| --- | --- | ---: | ---: | ---: |
+| always | SET | 21,365 | 0.063 ms | 0.089 ms |
+| always | GET | 23,266 | 0.056 ms | 0.089 ms |
+| everysec | SET | 22,821 | 0.055 ms | 0.071 ms |
+| everysec | GET | 25,920 | 0.052 ms | 0.084 ms |
+
+Both logs were 3,139,890 bytes. Observed restart was 16.5 ms for `always`
+and 16.9 ms for `everysec`.
 
 ---
+
 
 ## Testing & Quality Assurance
 
@@ -253,6 +266,8 @@ CalderaDB includes 5 dedicated unit test suites:
 ```bash
 # Execute unit tests
 make test
+make all
+python3 tests/testServer.py
 
 # Run tests under AddressSanitizer + LeakSanitizer + UBSan
 make debug

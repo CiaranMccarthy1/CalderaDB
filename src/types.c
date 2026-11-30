@@ -7,7 +7,7 @@ doc_id_t doc_id_from_string(const char* str) {
     doc_id_t id;
     id.len = strlen(str);
     id.data = malloc(id.len + 1);
-    memcpy(id.data, str, id.len + 1);
+    if (id.data) memcpy(id.data, str, id.len + 1);
     return id;
 }
 
@@ -20,8 +20,8 @@ void doc_id_free(doc_id_t* id) {
 binary_payload_t payload_from_bytes(const uint8_t* data, size_t len) {
     binary_payload_t p;
     p.len = len;
-    p.data = malloc(len);
-    memcpy(p.data, data, len);
+    p.data = malloc(len ? len : 1);
+    if (p.data && len) memcpy(p.data, data, len);
     return p;
 }
 
@@ -33,12 +33,17 @@ void payload_free(binary_payload_t* payload) {
 
 document_t* document_create(const char* id, const uint8_t* data, size_t len) {
     document_t* doc = calloc(1, sizeof(document_t));
+    if (!doc) return NULL;
+    doc->ref_count = 1;
     doc->id = doc_id_from_string(id);
     doc->payload = payload_from_bytes(data, len);
+    if (!doc->id.data || !doc->payload.data) {
+        document_free(doc);
+        return NULL;
+    }
     doc->size_bytes = len;
     doc->created_at = (timestamp_t)time(NULL);
     doc->modified_at = doc->created_at;
-    doc->ref_count = 1;
     return doc;
 }
 
