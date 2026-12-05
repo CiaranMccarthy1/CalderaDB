@@ -42,33 +42,22 @@ memory. The cache uses least-recently-used (LRU) eviction.
 
 ## Storage Format
 
-Value records in `data.flux` use the following layout. Integer fields use the host byte order.
+The v2 log starts with the eight bytes `CALDERA2`. Integer fields use the host byte order. Each record then contains the following fields in order.
 
-```
-+-------------------+--------------------+----------------------+-----------------------+-------------------+
-|  id_len (4 Bytes) |     id (N Bytes)   | payload_len (4 Bytes)|   payload (M Bytes)   | checksum (8 Bytes)|
-|    (uint32_t)     |      (char[])      |      (uint32_t)      |      (uint8_t[])      |  (uint64_t xxHash)|
-+-------------------+--------------------+----------------------+-----------------------+-------------------+
-```
+| Field | Size | Description |
+| :--- | :--- | :--- |
+| Key length | 4 bytes | Length of the key |
+| Payload length or type | 4 bytes | Value length or a reserved record type |
+| Header checksum | 8 bytes | xxHash64 of the two length fields |
+| Key | Variable | Raw key bytes |
+| Payload | Variable | Value or expiration deadline |
+| Record checksum | 8 bytes | xxHash64 of the preceding record bytes, including the header and key |
 
-### Binary Record Layout
-| Field | Type | Size | Description |
-| :--- | :--- | :--- | :--- |
-| `id_len` | `uint32_t` | 4 Bytes | Length of the document identifier string |
-| `id` | `char[]` | $N$ Bytes | Raw document ID bytes (not null-terminated on disk) |
-| `payload_len` | `uint32_t` | 4 Bytes | Length of the payload data in bytes |
-| `payload` | `uint8_t[]` | $M$ Bytes | Document payload / serialized data |
-| `checksum` | `uint64_t` | 8 Bytes | 64-bit checksum calculated over the payload |
+A delete uses type `0xFFFFFFFF` and has no payload. An expiration record uses type `0xFFFFFFFE` and has an eight-byte Unix deadline in seconds. Both have a record checksum. Checksums use native-endian word loads.
 
-A delete writes a tombstone with `payload_len = 0xFFFFFFFF`, no payload,
-and a zero checksum field. An expiration record uses `payload_len = 0xFFFFFFFE`,
-an 8-byte Unix deadline in seconds, and a checksum of the deadline bytes.
-Value and expiration checksums use xxHash64 with native-endian word loads.
-Checksums cover the payload or deadline bytes only.
+During startup, recovery verifies each complete header before using its lengths. A final short header or a validated header followed by a short body is treated as an interrupted append and truncated. If any complete header or record fails validation, startup stops and leaves the log intact.
 
-On startup, `cold_tier_recover()` scans `data.flux` to rebuild the index.
-It truncates an incomplete trailing record when recovery can identify one.
-A checksum mismatch in a complete record causes startup to fail.
+To upgrade a legacy log, stop the old server, take an offline copy, and run `./bin/calderadb --data-dir /path/to/data --migrate` with the new binary. Migration takes the store lock, verifies the legacy checksums, and atomically replaces the log with a compacted v2 copy. It preserves live values and their expiration deadlines. It refuses to modify a legacy log with a detectable checksum error or incomplete record. Legacy checksums cover payload bytes only, so check the offline copy against a known-good backup if you suspect key or metadata corruption. For an empty legacy store, initialize a fresh directory. Older binaries cannot read v2. After upgrading a primary, wait for it to publish a v2 snapshot before promoting its standby.
 
 ---
 
@@ -174,7 +163,9 @@ CalderaDB starts with built-in defaults. Command-line options and settings loade
 | `--hot-capacity <MiB>` | `1024` | Hot-tier document budget in MiB. Process memory also includes the indexes and other overhead. |
 | `--sync-policy <policy>` | `everysec` | Durability policy for cold tier (`always`, `everysec`, `no`) |
 | `--config <path>` | — | Path to configuration file |
-| `--compact` | — | Compact the log offline and exit |
+| `--compact` | — | Compact an existing log offline and exit |
+| `--init` | — | Initialize a new store and exit |
+| `--migrate` | — | Upgrade an offline legacy log to v2 and exit |
 | `--promote` | — | Promote a standby snapshot and start serving |
 | `--help, -h` | — | Show command-line help |
 
@@ -196,13 +187,17 @@ Log sync uses `fdatasync()` on Linux and `F_FULLFSYNC` on macOS.
 ### Starting the Server
 
 ```bash
+# Initialize a new store once
+./bin/calderadb --init
+
 # Run with default settings (port 9090, 1024 MiB hot-tier budget, everysec sync policy)
 ./bin/calderadb
 
 # Sync each mutation before acknowledging it
 ./bin/calderadb --sync-policy=always
 
-# Skip periodic and per-mutation syncs
+# Initialize a separate store and run it without periodic or per-mutation syncs
+./bin/calderadb --data-dir ./data --init
 ./bin/calderadb --port 6380 --data-dir ./data --sync-policy no
 ```
 
@@ -214,7 +209,9 @@ On normal shutdown, `SIGINT` and `SIGTERM` stop the listener, drain the
 connection workers, and trigger a final log sync attempt.
 
 Use an explicitly provisioned directory on persistent local storage with
-`--data-dir`. The server listens on IPv4 loopback and admits up to 128
+`--data-dir`. Run `--init` once after mounting the volume. Normal startup and
+offline compaction require an existing v2 log. For a restore, place the backup
+log in the destination directory before starting the server. The server listens on IPv4 loopback and admits up to 128
 connections. For remote clients, keep the listener on loopback and use an
 authenticated, encrypted proxy or tunnel.
 

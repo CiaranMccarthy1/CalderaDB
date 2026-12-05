@@ -41,8 +41,14 @@ struct cold_tier {
     pthread_t sync_thread;
     _Atomic bool sync_thread_running;
     _Atomic bool healthy;
+    bool legacy;
     pthread_mutex_t write_lock;
 };
+
+static const uint8_t log_magic[] = "CALDERA2";
+#define LOG_HEADER_SIZE (sizeof(log_magic) - 1)
+#define EXPIRATION_RECORD (UINT32_MAX - 1)
+enum { RECORD_HEADER_SIZE = 16, RECORD_OVERHEAD = 24 };
 
 // ponytail: real xxHash64 in ~30 lines
 #define XXH_PRIME64_1 0x9E3779B185EBCA87ULL
@@ -145,8 +151,35 @@ static bool sync_directory(const char* path) {
 
 static bool mark_promoted(cold_tier_t* tier, const char* directory);
 
-cold_tier_t* cold_tier_open(const char* data_dir, sync_policy_t sync_policy, bool promote) {
-    if (!data_dir || !*data_dir || strlen(data_dir) + sizeof("/index.flux") > 256) return NULL;
+static bool initialize_log(const char* path, const char* directory) {
+    char tmp_path[264];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.XXXXXX", path);
+    int fd = mkstemp(tmp_path);
+    if (fd < 0) return false;
+    ssize_t written = write(fd, log_magic, LOG_HEADER_SIZE);
+    if (written >= 0 && written != LOG_HEADER_SIZE) errno = EIO;
+    bool ok = written == LOG_HEADER_SIZE && fdatasync(fd) == 0;
+    int error = errno;
+    if (close(fd) != 0 && ok) {
+        ok = false;
+        error = errno;
+    }
+    if (ok && link(tmp_path, path) != 0) {
+        ok = false;
+        error = errno;
+    }
+    unlink(tmp_path);
+    errno = error;
+    return ok && sync_directory(directory);
+}
+
+typedef enum { OPEN_EXISTING, CREATE_IF_MISSING, INITIALIZE, PROMOTE, MIGRATE } open_mode_t;
+
+static cold_tier_t* open_store(const char* data_dir, sync_policy_t sync_policy, open_mode_t mode) {
+    if (!data_dir || !*data_dir || strlen(data_dir) + sizeof("/index.flux") > 256) {
+        errno = EINVAL;
+        return NULL;
+    }
     
     cold_tier_t* tier = calloc(1, sizeof(cold_tier_t));
     if (!tier) return NULL;
@@ -160,22 +193,19 @@ cold_tier_t* cold_tier_open(const char* data_dir, sync_policy_t sync_policy, boo
     snprintf(tier->data_path, sizeof(tier->data_path), "%s/data.flux", data_dir);
     snprintf(tier->index_path, sizeof(tier->index_path), "%s/index.flux", data_dir);
     
-    /* Create directory if it doesn't exist */
+    bool create = mode == INITIALIZE || mode == CREATE_IF_MISSING;
     struct stat st;
-    if (stat(data_dir, &st) != 0) {
+    if (create && stat(data_dir, &st) != 0 && errno == ENOENT) {
         char parent[sizeof(tier->data_path)];
         strcpy(parent, data_dir);
         size_t len = strlen(parent);
         while (len > 1 && parent[len - 1] == '/') parent[--len] = '\0';
         char* slash = strrchr(parent, '/');
         if (slash) *slash = '\0';
-        if (mkdir(data_dir, 0750) != 0 ||
-            !sync_directory(slash ? (*parent ? parent : "/") : ".")) {
-            pthread_mutex_destroy(&tier->write_lock);
-            free(tier);
-            return NULL;
-        }
+        if ((mkdir(data_dir, 0750) != 0 && errno != EEXIST) ||
+            !sync_directory(slash ? (*parent ? parent : "/") : ".")) goto failed;
     }
+    if (!create && stat(tier->data_path, &st) != 0) goto failed;
     
     /* Lock before opening the log because snapshot publication can replace it. */
     tier->index_fp = fopen(tier->index_path, "ab+");
@@ -188,53 +218,97 @@ cold_tier_t* cold_tier_open(const char* data_dir, sync_policy_t sync_policy, boo
     if (!promoted && errno != ENOENT) goto failed;
     snprintf(marker_path, sizeof(marker_path), "%s/standby", data_dir);
     bool standby = lstat(marker_path, &marker) == 0;
-    if ((!standby && errno != ENOENT) || (standby && !promoted && !promote) ||
-        (promote && (!standby || stat(tier->data_path, &marker) != 0))) goto failed;
+    if (!standby && errno != ENOENT) goto failed;
+    if ((standby && !promoted && mode != PROMOTE) || (mode == PROMOTE && !standby) ||
+        (mode == INITIALIZE && promoted)) {
+        errno = EINVAL;
+        goto failed;
+    }
 
-    tier->data_fp = fopen(tier->data_path, "ab+");
-    if (!tier->data_fp) goto failed;
-    tier->fd = fileno(tier->data_fp);
+    if (mode == INITIALIZE && !initialize_log(tier->data_path, data_dir)) goto failed;
+    int fd = open(tier->data_path, O_RDWR | O_APPEND | O_NONBLOCK);
+    if (fd < 0 && errno == ENOENT && mode == CREATE_IF_MISSING && !promoted &&
+        initialize_log(tier->data_path, data_dir))
+        fd = open(tier->data_path, O_RDWR | O_APPEND | O_NONBLOCK);
+    if (fd < 0) goto failed;
+    int status = fstat(fd, &st);
+    if (status != 0 || !S_ISREG(st.st_mode)) {
+        int error = status != 0 ? errno : EINVAL;
+        close(fd);
+        errno = error;
+        goto failed;
+    }
+    tier->data_fp = fdopen(fd, "ab+");
+    if (!tier->data_fp) {
+        int error = errno;
+        close(fd);
+        errno = error;
+        goto failed;
+    }
+    tier->fd = fd;
     if (setvbuf(tier->data_fp, NULL, _IONBF, 0) != 0) goto failed;
 
     tier->index = hashtable_create(1024);
-    if (!tier->index) {
-        fclose(tier->data_fp);
-        fclose(tier->index_fp);
-        pthread_mutex_destroy(&tier->write_lock);
-        free(tier);
-        return NULL;
+    if (!tier->index) goto failed;
+
+    uint8_t magic[LOG_HEADER_SIZE];
+    if (!sync_directory(data_dir)) goto failed;
+    size_t magic_len = fread(magic, 1, sizeof(magic), tier->data_fp);
+    if (ferror(tier->data_fp)) goto failed;
+    if (magic_len != sizeof(magic) || memcmp(magic, log_magic, sizeof(magic)) != 0) {
+        if (mode != MIGRATE || magic_len != sizeof(magic)) {
+            fprintf(stderr, "CalderaDB missing v2 log header. Use --migrate for a legacy store.\n");
+            errno = EINVAL;
+            goto failed;
+        }
+        tier->legacy = true;
     }
-    
-    tier->total_bytes = 0;
-    tier->doc_count = 0;
-    tier->current_offset = 0;
-    
-    /* Recover index from data file */
-    if (!sync_directory(data_dir) || !cold_tier_recover(tier) ||
-        (promote && !mark_promoted(tier, data_dir))) {
-        cold_tier_destroy(tier);
-        return NULL;
-    }
+    if (!cold_tier_recover(tier) || (mode == PROMOTE && !mark_promoted(tier, data_dir))) goto failed;
     
     /* Spawn background sync thread for SYNC_EVERYSEC */
     if (tier->sync_policy == SYNC_EVERYSEC) {
         tier->sync_thread_running = 1;
-        if (pthread_create(&tier->sync_thread, NULL, sync_thread_func, tier) != 0) {
+        int error = pthread_create(&tier->sync_thread, NULL, sync_thread_func, tier);
+        if (error != 0) {
             tier->sync_thread_running = false;
-            cold_tier_destroy(tier);
-            return NULL;
+            errno = error;
+            goto failed;
         }
     }
     
     return tier;
 
-failed:
+failed: {
+    int error = errno;
     cold_tier_destroy(tier);
+    errno = error;
     return NULL;
+}
+}
+
+cold_tier_t* cold_tier_open(const char* directory, sync_policy_t policy, bool promote) {
+    return open_store(directory, policy, promote ? PROMOTE : OPEN_EXISTING);
 }
 
 cold_tier_t* cold_tier_create(const char* directory, sync_policy_t policy) {
-    return cold_tier_open(directory, policy, false);
+    return open_store(directory, policy, CREATE_IF_MISSING);
+}
+
+bool cold_tier_initialize(const char* directory) {
+    cold_tier_t* tier = open_store(directory, SYNC_ALWAYS, INITIALIZE);
+    if (!tier) return false;
+    cold_tier_destroy(tier);
+    return true;
+}
+
+bool cold_tier_migrate(const char* directory) {
+    cold_tier_t* tier = open_store(directory, SYNC_ALWAYS, MIGRATE);
+    if (!tier) return false;
+    bool ok = !tier->legacy || cold_tier_compact(tier);
+    int error = errno;
+    cold_tier_destroy(tier);
+    errno = error;
+    return ok;
 }
 
 void cold_tier_destroy(cold_tier_t* tier) {
@@ -268,17 +342,122 @@ void cold_tier_destroy(cold_tier_t* tier) {
     free(tier);
 }
 
-#define EXPIRATION_RECORD (UINT32_MAX - 1)
+static size_t payload_size(uint32_t length) {
+    return length == UINT32_MAX ? 0 : length == EXPIRATION_RECORD ? 8 : length;
+}
 
-static bool write_record(FILE* fp, const doc_id_t* id, const uint8_t* payload,
-                         uint32_t len, size_t bytes) {
-    uint32_t id_len = id->len;
-    uint64_t checksum = bytes || len != UINT32_MAX ? xxhash64(payload, bytes) : 0;
-    return fwrite(&id_len, 1, 4, fp) == 4 &&
-           fwrite(id->data, 1, id_len, fp) == id_len &&
-           fwrite(&len, 1, 4, fp) == 4 &&
-           (!bytes || fwrite(payload, 1, bytes, fp) == bytes) &&
-           fwrite(&checksum, 1, 8, fp) == 8;
+static bool write_record(FILE* fp, const doc_id_t* id, const uint8_t* payload, uint32_t length) {
+    size_t bytes = payload_size(length);
+    if (bytes > SIZE_MAX - RECORD_OVERHEAD - id->len) {
+        errno = EOVERFLOW;
+        return false;
+    }
+    size_t size = RECORD_OVERHEAD + id->len + bytes;
+    uint8_t* record = malloc(size);
+    if (!record) return false;
+
+    uint32_t key_length = id->len;
+    memcpy(record, &key_length, 4);
+    memcpy(record + 4, &length, 4);
+    uint64_t header_checksum = xxhash64(record, 8);
+    memcpy(record + 8, &header_checksum, 8);
+    memcpy(record + RECORD_HEADER_SIZE, id->data, id->len);
+    if (bytes) memcpy(record + RECORD_HEADER_SIZE + id->len, payload, bytes);
+    uint64_t checksum = xxhash64(record, size - 8);
+    memcpy(record + size - 8, &checksum, 8);
+
+    bool ok = fwrite(record, 1, size, fp) == size;
+    free(record);
+    return ok;
+}
+
+typedef struct {
+    uint8_t* data;
+    doc_id_t key;
+    uint8_t* payload;
+    uint32_t length;
+    size_t disk_size;
+} log_record_t;
+
+/* A short v2 record is repairable only if its complete header, when present, validates. */
+static bool read_record(cold_tier_t* tier, uint64_t remaining, log_record_t* record) {
+    FILE* fp = tier->data_fp;
+    uint8_t header[RECORD_HEADER_SIZE];
+    uint32_t key_length, length;
+    size_t overhead = tier->legacy ? 16 : RECORD_OVERHEAD;
+    if (remaining < overhead - 8) goto short_record;
+    if (tier->legacy) {
+        if (fread(&key_length, 1, 4, fp) != 4) goto corrupt;
+        if (!key_length || key_length > 65536 || remaining < overhead + key_length) goto corrupt;
+        if (fseeko(fp, key_length, SEEK_CUR) != 0 || fread(&length, 1, 4, fp) != 4 ||
+            fseeko(fp, -(off_t)(key_length + 4), SEEK_CUR) != 0) goto corrupt;
+    } else {
+        uint64_t header_checksum;
+        if (fread(header, 1, sizeof(header), fp) != sizeof(header)) goto corrupt;
+        memcpy(&header_checksum, header + 8, 8);
+        if (header_checksum != xxhash64(header, 8)) goto corrupt;
+        memcpy(&key_length, header, 4);
+        memcpy(&length, header + 4, 4);
+        if (!key_length || key_length > 65536) goto corrupt;
+    }
+
+    size_t bytes = payload_size(length);
+    uint64_t size = (uint64_t)RECORD_OVERHEAD + key_length + bytes;
+    if (remaining < overhead + (uint64_t)key_length + bytes) goto short_record;
+    if (size > SIZE_MAX) goto corrupt;
+    uint8_t* data = malloc(size);
+    if (!data) return false;
+    uint8_t* key = data + RECORD_HEADER_SIZE;
+    uint8_t* payload = key + key_length;
+    bool ok;
+    if (tier->legacy) {
+        ok = fread(key, 1, key_length, fp) == key_length && fseeko(fp, 4, SEEK_CUR) == 0 &&
+             fread(payload, 1, bytes + 8, fp) == bytes + 8;
+    } else {
+        memcpy(data, header, sizeof(header));
+        ok = fread(key, 1, key_length + bytes + 8, fp) == key_length + bytes + 8;
+    }
+
+    if (ok) {
+        uint64_t checksum;
+        memcpy(&checksum, payload + bytes, 8);
+        uint64_t expected = tier->legacy ?
+            (length == UINT32_MAX ? 0 : xxhash64(payload, bytes)) : xxhash64(data, size - 8);
+        ok = checksum == expected;
+    }
+    if (!ok) {
+        free(data);
+        goto corrupt;
+    }
+    *record = (log_record_t){
+        .data = data, .key = {(char*)key, key_length}, .payload = payload,
+        .length = length, .disk_size = overhead + key_length + bytes,
+    };
+    return true;
+
+short_record:
+    if (!tier->legacy) {
+        errno = ENODATA;
+        return false;
+    }
+corrupt:
+    errno = EIO;
+    return false;
+}
+
+static bool read_value(cold_tier_t* tier, const doc_id_t* key, const index_entry_t* entry,
+                       log_record_t* record) {
+    uint64_t size = (tier->legacy ? 16 : RECORD_OVERHEAD) + (uint64_t)key->len + entry->payload_len;
+    if (fseeko(tier->data_fp, entry->offset, SEEK_SET) != 0 ||
+        !read_record(tier, size, record)) {
+        if (errno != ENOMEM) errno = EIO;
+        return false;
+    }
+    if (record->length == entry->payload_len && record->key.len == key->len &&
+        memcmp(record->key.data, key->data, key->len) == 0) return true;
+    free(record->data);
+    errno = EIO;
+    return false;
 }
 
 /* The caller holds write_lock. */
@@ -286,9 +465,8 @@ static bool append_record(cold_tier_t* tier, const doc_id_t* id,
                           const uint8_t* payload, uint32_t len) {
     if (!tier->healthy) return false;
 
-    size_t bytes = len == UINT32_MAX ? 0 : len == EXPIRATION_RECORD ? 8 : len;
     FILE* fp = tier->data_fp;
-    if (!write_record(fp, id, payload, len, bytes) || fflush(fp) != 0 ||
+    if (!write_record(fp, id, payload, len) || fflush(fp) != 0 ||
         (tier->sync_policy == SYNC_ALWAYS && fdatasync(tier->fd) != 0)) {
         perror("CalderaDB append");
         tier->healthy = false;
@@ -298,7 +476,7 @@ static bool append_record(cold_tier_t* tier, const doc_id_t* id,
         return false;
     }
 
-    size_t record_len = 16 + id->len + bytes;
+    size_t record_len = RECORD_OVERHEAD + id->len + payload_size(len);
     tier->current_offset += record_len;
     if (tier->sync_policy == SYNC_ALWAYS)
         tier->last_sync_time = time(NULL);
@@ -347,32 +525,19 @@ document_t* cold_tier_read(cold_tier_t* tier, const doc_id_t* id) {
     document_t* doc = NULL;
     int error = ENOENT;
     if (entry && (!entry->expires_at || entry->expires_at > (uint64_t)time(NULL))) {
-        size_t len = 16 + id->len + entry->payload_len;
-        uint8_t* record = malloc(len);
-        error = ENOMEM;
-        if (record) {
-            uint32_t id_len, payload_len;
-            uint64_t checksum;
-            error = EIO;
-            if (fseeko(tier->data_fp, entry->offset, SEEK_SET) == 0 &&
-                fread(record, 1, len, tier->data_fp) == len) {
-                memcpy(&id_len, record, 4);
-                memcpy(&payload_len, record + 4 + id->len, 4);
-                memcpy(&checksum, record + len - 8, 8);
-                if (id_len == id->len && payload_len == entry->payload_len &&
-                    memcmp(record + 4, id->data, id->len) == 0 &&
-                    checksum == xxhash64(record + 8 + id->len, payload_len)) {
-                    doc = document_create(id->data, record + 8 + id->len, payload_len);
-                    error = doc ? 0 : ENOMEM;
-                    if (doc) {
-                        doc->version = entry->version;
-                        doc->modified_at = entry->modified_at;
-                        doc->location = TIER_COLD;
-                        doc->expires_at = entry->expires_at;
-                    }
-                }
+        log_record_t record;
+        if (read_value(tier, id, entry, &record)) {
+            doc = document_create(id->data, record.payload, record.length);
+            free(record.data);
+            error = doc ? 0 : ENOMEM;
+            if (doc) {
+                doc->version = entry->version;
+                doc->modified_at = entry->modified_at;
+                doc->location = TIER_COLD;
+                doc->expires_at = entry->expires_at;
             }
-            free(record);
+        } else {
+            error = errno;
             if (error == EIO) {
                 fprintf(stderr, "CalderaDB read failed at offset %llu\n",
                         (unsigned long long)entry->offset);
@@ -485,164 +650,68 @@ uint64_t cold_tier_last_sync_time(const cold_tier_t* tier) {
     return tier ? atomic_load_explicit(&tier->last_sync_time, memory_order_relaxed) : 0;
 }
 
-bool cold_tier_recover(cold_tier_t* tier) {
-    if (!tier) return false;
-    
-    pthread_mutex_lock(&tier->write_lock);
-    
-    uint64_t offset = 0;
-    if (fseeko(tier->data_fp, 0, SEEK_END) != 0) goto failed;
-    off_t end = ftello(tier->data_fp);
-    if (end < 0) goto failed;
-    uint64_t file_size = end;
-    if (file_size == 0) {
-        pthread_mutex_unlock(&tier->write_lock);
-        return true;
-    }
-    
-    if (fseeko(tier->data_fp, 0, SEEK_SET) != 0) goto failed;
-    uint64_t valid_offset = 0;
-    bool truncate_needed = false;
-    
-    while (offset < file_size) {
-        uint32_t id_len;
-        if (fread(&id_len, sizeof(uint32_t), 1, tier->data_fp) != 1) {
-            truncate_needed = true;
-            break;
+static bool replay_record(cold_tier_t* tier, const log_record_t* record, uint64_t offset) {
+    index_entry_t* entry = (index_entry_t*)hashtable_lookup(tier->index, &record->key);
+    if (record->length == EXPIRATION_RECORD) {
+        uint64_t deadline;
+        memcpy(&deadline, record->payload, sizeof(deadline));
+        if (!entry || !deadline) {
+            errno = EIO;
+            return false;
         }
-        
-        // Sanity check on id_len
-        if (id_len == 0 || id_len > 65536) goto failed;
-        if (offset + sizeof(uint32_t) + id_len > file_size) {
-            truncate_needed = true;
-            break;
+        entry->expires_at = deadline;
+    } else if (record->length == UINT32_MAX) {
+        if (entry) {
+            tier->doc_count--;
+            tier->total_bytes -= entry->payload_len;
+            hashtable_remove(tier->index, &record->key);
+            free(entry);
         }
-        
-        char* id_data = malloc(id_len + 1);
-        if (!id_data) goto failed;
-        if (fread(id_data, id_len, 1, tier->data_fp) != 1) {
-            free(id_data);
-            truncate_needed = true;
-            break;
-        }
-        id_data[id_len] = '\0';
-        doc_id_t key = {.data = id_data, .len = id_len};
-        
-        uint32_t payload_len;
-        if (fread(&payload_len, sizeof(uint32_t), 1, tier->data_fp) != 1) {
-            free(id_data);
-            truncate_needed = true;
-            break;
-        }
-        
-        if (payload_len == EXPIRATION_RECORD) {
-            uint64_t deadline, checksum;
-            if (fread(&deadline, 1, 8, tier->data_fp) != 8 ||
-                fread(&checksum, 1, 8, tier->data_fp) != 8) {
-                free(id_data);
-                truncate_needed = true;
-                break;
-            }
-            index_entry_t* entry = (index_entry_t*)hashtable_lookup(tier->index, &key);
-            free(id_data);
-            if (!entry || !deadline || checksum != xxhash64((const uint8_t*)&deadline, 8))
-                goto failed;
-            entry->expires_at = deadline;
-            offset += 24 + id_len;
-            valid_offset = offset;
-            tier->current_offset = offset;
-            continue;
-        }
-
-        if (payload_len == 0xFFFFFFFF) {
-            // Tombstone record: remove from index on recovery
-            uint64_t checksum;
-            if (fread(&checksum, sizeof(uint64_t), 1, tier->data_fp) != 1) {
-                free(id_data);
-                truncate_needed = true;
-                break;
-            }
-            if (checksum != 0) {
-                free(id_data);
-                goto failed;
-            }
-            index_entry_t* existing = (index_entry_t*)hashtable_lookup(tier->index, &key);
-            if (existing) {
-                if (tier->doc_count > 0) tier->doc_count--;
-                if (tier->total_bytes >= existing->payload_len) tier->total_bytes -= existing->payload_len;
-                free(existing);
-                hashtable_remove(tier->index, &key);
-            }
-            free(id_data);
-            offset += 4 + id_len + 4 + 8;
-            valid_offset = offset;
-            tier->current_offset = offset;
-            continue;
-        }
-        
-        if (offset + 4 + id_len + 4 + (uint64_t)payload_len + 8 > file_size) {
-            free(id_data);
-            truncate_needed = true;
-            break;
-        }
-        
-        uint8_t* payload = malloc(payload_len ? payload_len : 1);
-        if (!payload) {
-            free(id_data);
-            goto failed;
-        }
-        
-        if (fread(payload, 1, payload_len, tier->data_fp) != payload_len) {
-            free(id_data);
-            free(payload);
-            truncate_needed = true;
-            break;
-        }
-        
-        uint64_t checksum;
-        if (fread(&checksum, sizeof(uint64_t), 1, tier->data_fp) != 1) {
-            free(id_data);
-            free(payload);
-            truncate_needed = true;
-            break;
-        }
-        
-        uint64_t computed_checksum = xxhash64(payload, payload_len);
-        free(payload);
-        
-        if (checksum != computed_checksum) {
-            free(id_data);
-            goto failed;
-        }
-        
-        index_entry_t* entry = (index_entry_t*)hashtable_lookup(tier->index, &key);
+    } else {
         if (entry) {
             tier->total_bytes -= entry->payload_len;
         } else {
             entry = malloc(sizeof(*entry));
-            if (!entry || !hashtable_insert(tier->index, &key, (document_t*)entry)) {
+            if (!entry || !hashtable_insert(tier->index, &record->key, (document_t*)entry)) {
                 free(entry);
-                free(id_data);
-                goto failed;
+                errno = ENOMEM;
+                return false;
             }
             tier->doc_count++;
         }
-        *entry = (index_entry_t){.offset = offset, .payload_len = payload_len, .version = 1};
-        free(id_data);
-        
-        offset += 16 + id_len + (uint64_t)payload_len;
-        valid_offset = offset;
-        tier->total_bytes += payload_len;
-        tier->current_offset = offset;
+        *entry = (index_entry_t){.offset = offset, .payload_len = record->length, .version = 1};
+        tier->total_bytes += record->length;
     }
-    
-    if (truncate_needed && valid_offset < file_size) {
-        if (ferror(tier->data_fp) || ftruncate(tier->fd, valid_offset) != 0 ||
-            fdatasync(tier->fd) != 0 ||
-            fseeko(tier->data_fp, valid_offset, SEEK_SET) != 0) goto failed;
-        tier->current_offset = valid_offset;
+    return true;
+}
+
+bool cold_tier_recover(cold_tier_t* tier) {
+    if (!tier) return false;
+    pthread_mutex_lock(&tier->write_lock);
+
+    uint64_t offset = tier->legacy ? 0 : LOG_HEADER_SIZE;
+    if (fseeko(tier->data_fp, 0, SEEK_END) != 0) goto failed;
+    off_t end = ftello(tier->data_fp);
+    if (end < 0 || fseeko(tier->data_fp, offset, SEEK_SET) != 0) goto failed;
+    if ((uint64_t)end < offset) {
+        errno = EIO;
+        goto failed;
     }
-    
+
+    while (offset < (uint64_t)end) {
+        log_record_t record;
+        if (!read_record(tier, (uint64_t)end - offset, &record)) {
+            if (errno != ENODATA || ftruncate(tier->fd, offset) != 0 ||
+                fdatasync(tier->fd) != 0 || fseeko(tier->data_fp, offset, SEEK_SET) != 0)
+                goto failed;
+            break;
+        }
+        bool ok = replay_record(tier, &record, offset);
+        free(record.data);
+        if (!ok) goto failed;
+        offset += record.disk_size;
+    }
+    tier->current_offset = offset;
     pthread_mutex_unlock(&tier->write_lock);
     return true;
 
@@ -709,8 +778,9 @@ static bool rewrite_log(cold_tier_t* tier, const char* backup_dir, bool replace_
     }
     ht_iter_t* iter = hashtable_iter_create(tier->index);
     ht_iter_t* publish = hashtable_iter_create(tier->index);
-    if (!iter || !publish) goto cleanup_iter;
-    uint64_t offset = 0;
+    if (!iter || !publish ||
+        fwrite(log_magic, 1, LOG_HEADER_SIZE, replacement) != LOG_HEADER_SIZE) goto cleanup_iter;
+    uint64_t offset = LOG_HEADER_SIZE;
     uint64_t now = time(NULL);
     doc_id_t key;
     document_t* value;
@@ -720,30 +790,21 @@ static bool rewrite_log(cold_tier_t* tier, const char* backup_dir, bool replace_
             entry->compacted_offset = UINT64_MAX;
             continue;
         }
-        size_t len = 16 + key.len + entry->payload_len;
-        uint8_t* record = malloc(len);
-        if (!record) goto cleanup_iter;
-        uint32_t key_len, payload_len;
-        uint64_t checksum;
-        bool copied = fseeko(tier->data_fp, entry->offset, SEEK_SET) == 0 &&
-                      fread(record, 1, len, tier->data_fp) == len;
-        if (copied) {
-            memcpy(&key_len, record, 4);
-            memcpy(&payload_len, record + 4 + key.len, 4);
-            memcpy(&checksum, record + len - 8, 8);
-            copied = key_len == key.len && payload_len == entry->payload_len &&
-                     memcmp(record + 4, key.data, key.len) == 0 &&
-                     checksum == xxhash64(record + 8 + key.len, payload_len) &&
-                     fwrite(record, 1, len, replacement) == len;
-        }
-        free(record);
+        log_record_t record;
+        if (!read_value(tier, &key, entry, &record)) goto cleanup_iter;
+        bool copied;
+        if (tier->legacy)
+            copied = write_record(replacement, &key, record.payload, record.length);
+        else
+            copied = fwrite(record.data, 1, record.disk_size, replacement) == record.disk_size;
+        free(record.data);
         if (!copied) goto cleanup_iter;
         entry->compacted_offset = offset;
-        offset += len;
+        offset += RECORD_OVERHEAD + key.len + entry->payload_len;
         if (entry->expires_at) {
             if (!write_record(replacement, &key, (const uint8_t*)&entry->expires_at,
-                              EXPIRATION_RECORD, 8)) goto cleanup_iter;
-            offset += 24 + key.len;
+                              EXPIRATION_RECORD)) goto cleanup_iter;
+            offset += RECORD_OVERHEAD + key.len + 8;
         }
     }
     if (fflush(replacement) != 0 || fdatasync(fd) != 0) goto cleanup_iter;
@@ -759,6 +820,7 @@ static bool rewrite_log(cold_tier_t* tier, const char* backup_dir, bool replace_
         fclose(tier->data_fp);
         tier->data_fp = replacement;
         tier->fd = fd;
+        tier->legacy = false;
         replacement = NULL;
         tier->current_offset = offset;
         while (hashtable_iter_next(publish, &key, &value)) {

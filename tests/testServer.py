@@ -3,6 +3,7 @@ import resource
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import tempfile
 import time
@@ -29,6 +30,13 @@ def start(directory, port, file_limit=None, env=None, extra=()):
     )
 
 
+def maintenance(directory, command):
+    return subprocess.run(
+        ["bin/calderadb", "--data-dir", str(directory), command],
+        env=TEST_ENV, stdout=subprocess.DEVNULL, timeout=5,
+    ).returncode
+
+
 def connect(process, port):
     deadline = time.monotonic() + 5
     while process.poll() is None and time.monotonic() < deadline:
@@ -46,6 +54,15 @@ with tempfile.TemporaryDirectory() as tmp:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
 
+    assert start(data, port).wait(timeout=5) == 1
+    assert not data.exists()
+    data.mkdir()  # A mountpoint without the mounted store.
+    assert start(data, port).wait(timeout=5) == 1
+    assert maintenance(data, "--compact") == 1
+    assert not list(data.iterdir())
+    assert maintenance(data, "--init") == 0
+    assert maintenance(data, "--init") == 1
+
     server = start(data, port)
     try:
         with connect(server, port) as client, client.makefile("rb") as replies:
@@ -59,15 +76,15 @@ with tempfile.TemporaryDirectory() as tmp:
             assert replies.readline() == b"+PONG\r\n"
             assert replies.readline() == b"-ERR invalid request\r\n"
             assert replies.readline() == b"+READY\r\n"
-            client.sendall(b"SET hot first\nCAS hot wrong rejected\nCAS hot first latest\nSET gone value\nDEL gone\n")
-            assert [replies.readline() for _ in range(5)] == [
-                b"+OK\r\n", b"-MISMATCH\r\n", b"+OK\r\n", b"+OK\r\n", b"+OK\r\n"
+            client.sendall(b"SET hot first\nCAS hot wrong rejected\nCAS hot first latest\n"
+                           b"SET kept second\nSET gone value\nDEL gone\n")
+            assert [replies.readline() for _ in range(6)] == [
+                b"+OK\r\n", b"-MISMATCH\r\n", b"+OK\r\n", b"+OK\r\n", b"+OK\r\n", b"+OK\r\n"
             ]
             server.kill()
             server.wait(timeout=5)
 
-        subprocess.run(["bin/calderadb", "--compact", "--data-dir", str(data)],
-                       check=True, stdout=subprocess.DEVNULL)
+        assert maintenance(data, "--compact") == 0
         server = start(data, port)
         with connect(server, port) as client, client.makefile("rb") as replies:
             client.sendall(b"GET hot\nGET gone\n")
@@ -96,12 +113,14 @@ with tempfile.TemporaryDirectory() as tmp:
         assert server.wait(timeout=5) == 0
         assert log.read_bytes() == (data / "data.flux").read_bytes()
 
-        damaged = bytearray(log.read_bytes())
-        damaged[11] ^= 1
-        log.write_bytes(damaged)
-        server = start(backup, port)
-        assert server.wait(timeout=5) == 1
-        assert log.read_bytes() == damaged
+        original = log.read_bytes()
+        for offset in (0, 8, 12, 24, 28):
+            damaged = bytearray(original)
+            damaged[offset] ^= 0x80
+            log.write_bytes(damaged)
+            server = start(backup, port)
+            assert server.wait(timeout=5) == 1
+            assert log.read_bytes() == damaged
     finally:
         if server.poll() is None:
             server.terminate()
@@ -123,6 +142,7 @@ with tempfile.TemporaryDirectory() as tmp:
                CALDERADB_ADMIN_TOKEN="test-admin",
                CALDERADB_BACKUP_DIR=str(backup),
                CALDERADB_REPLICA_DIR=str(replica))
+    assert maintenance(data, "--init") == 0
     server = start(data, port, env=env)
     payload = b"a\x00\nb\r" * 1024
     try:
@@ -152,7 +172,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
         snapshot = replica / "data.flux"
         deadline = time.monotonic() + 10
-        while not snapshot.exists() or snapshot.stat().st_size == 0:
+        while not snapshot.exists() or snapshot.stat().st_size <= 8:
             assert time.monotonic() < deadline, "replica did not receive data"
             time.sleep(0.05)
         server.terminate()
@@ -192,3 +212,47 @@ with tempfile.TemporaryDirectory() as tmp:
             assert server.wait(timeout=5) == 0
 
 print("TCP authentication, binary values, TTL, scans, online maintenance and promotion passed")
+
+
+def legacy_record(key, length, payload, checksum):
+    return struct.pack("=I", len(key)) + key + struct.pack("=I", length) + payload + struct.pack("=Q", checksum)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    data = Path(tmp)
+    log = data / "data.flux"
+    checksum_x = 0x5C80C09683041123
+    deadline = bytes.fromhex("0100000000000001")
+    legacy = (legacy_record(b"live", 1, b"x", checksum_x) +
+              legacy_record(b"live", 0xFFFFFFFE, deadline, 0xCFC78B5026837F8A) +
+              legacy_record(b"gone", 1, b"x", checksum_x) +
+              legacy_record(b"gone", 0xFFFFFFFF, b"", 0))
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    log.write_bytes(legacy[:-1])
+    assert maintenance(data, "--migrate") == 1
+    assert log.read_bytes() == legacy[:-1]
+    log.write_bytes(legacy)
+    assert start(data, port).wait(timeout=5) == 1
+    assert log.read_bytes() == legacy
+    assert maintenance(data, "--migrate") == 0
+    migrated = log.read_bytes()
+    assert migrated.startswith(b"CALDERA2")
+    expiration_offset = 8 + 24 + len(b"live") + 1
+    assert struct.unpack_from("=II", migrated, expiration_offset) == (4, 0xFFFFFFFE)
+    assert migrated[expiration_offset + 20:expiration_offset + 28] == deadline
+    assert maintenance(data, "--migrate") == 0
+    assert log.read_bytes() == migrated
+    server = start(data, port)
+    try:
+        with connect(server, port) as client, client.makefile("rb") as replies:
+            client.sendall(b"GET live\nGET gone\n")
+            assert replies.readline() == b"+x\r\n"
+            assert replies.readline() == b"-NOT_FOUND\r\n"
+    finally:
+        server.terminate()
+        assert server.wait(timeout=5) == 0
+
+print("TCP initialization, migration, and recovery integrity checks passed")

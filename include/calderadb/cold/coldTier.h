@@ -19,6 +19,8 @@ typedef struct cold_tier cold_tier_t;
 /* Create/destroy */
 cold_tier_t* cold_tier_create(const char* data_dir, sync_policy_t sync_policy);
 cold_tier_t* cold_tier_open(const char* directory, sync_policy_t policy, bool promote);
+bool cold_tier_initialize(const char* directory);
+bool cold_tier_migrate(const char* directory);
 void cold_tier_destroy(cold_tier_t* tier);
 
 /* Core operations */

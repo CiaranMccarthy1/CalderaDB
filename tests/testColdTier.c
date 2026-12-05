@@ -218,23 +218,18 @@ void test_cold_tier_sync_no_and_partial_recovery() {
     document_t* doc2 = document_create("full_doc_2", (const uint8_t*)"calderadb", 9);
     assert(cold_tier_append(tier, doc1));
     assert(cold_tier_append(tier, doc2));
-    
+    uint64_t committed_size = cold_tier_log_bytes(tier);
+    document_t* trailing = document_create("partial_trailing", (const uint8_t*)"short", 5);
+    assert(trailing && cold_tier_append(tier, trailing));
+    document_free(trailing);
+    uint64_t complete_size = cold_tier_log_bytes(tier);
     cold_tier_destroy(tier);
-    
-    // Simulate an unclean crash with a partial/corrupted trailing record written at EOF
-    FILE* fp = fopen(TEST_DIR "/data.flux", "ab");
-    assert(fp != NULL);
-    uint32_t bogus_id_len = 16;
-    fwrite(&bogus_id_len, sizeof(uint32_t), 1, fp);
-    fwrite("partial_trailing", 16, 1, fp);
-    uint32_t bogus_payload_len = 100; // truncated payload, file ends abruptly
-    fwrite(&bogus_payload_len, sizeof(uint32_t), 1, fp);
-    fwrite("short", 5, 1, fp);
-    fclose(fp);
-    
-    // Recover with cold_tier_create
-    cold_tier_t* tier_recovered = cold_tier_create(TEST_DIR, SYNC_NO);
+
+    assert(truncate(TEST_DIR "/data.flux", complete_size - 10) == 0);
+
+    cold_tier_t* tier_recovered = cold_tier_open(TEST_DIR, SYNC_NO, false);
     assert(tier_recovered != NULL);
+    assert(cold_tier_log_bytes(tier_recovered) == committed_size);
     
     doc_id_t id1 = doc_id_from_string("full_doc_1");
     doc_id_t id2 = doc_id_from_string("full_doc_2");

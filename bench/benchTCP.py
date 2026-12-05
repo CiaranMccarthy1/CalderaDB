@@ -43,6 +43,7 @@ for policy in ("always", "everysec"):
         probe.close()
         args = ["bin/calderadb", "--data-dir", directory, "--port", str(port),
                 "--hot-capacity", "1", "--sync-policy", policy]
+        subprocess.run([*args, "--init"], check=True, stdout=subprocess.DEVNULL)
         process, _ = start(args, port)
         try:
             payload = b"x" * 1024

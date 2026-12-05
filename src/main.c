@@ -286,6 +286,8 @@ static void print_usage(const char* prog) {
     printf("  --sync-policy=<val>           Durability sync policy for cold tier\n");
     printf("  --promote                     Fence snapshot updates and serve the replica\n");
     printf("  --compact                     Compact the data directory and exit\n");
+    printf("  --init                        Initialize a new data directory and exit\n");
+    printf("  --migrate                     Upgrade an offline legacy log to v2 and exit\n");
     printf("  --config <path>               Load configuration file\n");
     printf("  --help, -h                    Show this help message\n");
 }
@@ -302,6 +304,8 @@ int main(int argc, char** argv) {
     
     bool compact = false;
     bool promote = false;
+    bool initialize = false;
+    bool migrate = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
@@ -312,6 +316,10 @@ int main(int argc, char** argv) {
             promote = true;
         } else if (strcmp(argv[i], "--compact") == 0) {
             compact = true;
+        } else if (strcmp(argv[i], "--init") == 0) {
+            initialize = true;
+        } else if (strcmp(argv[i], "--migrate") == 0) {
+            migrate = true;
         } else if (strcmp(argv[i], "--data-dir") == 0 && i + 1 < argc) {
             if (strlen(argv[++i]) >= sizeof(config.data_dir)) goto invalid;
             strcpy(config.data_dir, argv[i]);
@@ -331,11 +339,19 @@ int main(int argc, char** argv) {
         }
     }
     
-    if (config.sync_policy == (sync_policy_t)-1 ||
-        (promote && (compact || getenv("CALDERADB_REPLICA_DIR")))) goto invalid;
+    if (config.sync_policy == (sync_policy_t)-1 || compact + promote + initialize + migrate > 1 ||
+        (promote && getenv("CALDERADB_REPLICA_DIR"))) goto invalid;
+    if (initialize || migrate) {
+        bool ok = initialize ? cold_tier_initialize(config.data_dir) : cold_tier_migrate(config.data_dir);
+        if (!ok) perror(initialize ? "CalderaDB initialization" : "CalderaDB migration");
+        return ok ? 0 : 1;
+    }
     if (compact) {
-        cold_tier_t* tier = cold_tier_create(config.data_dir, SYNC_ALWAYS);
-        if (!tier) return 1;
+        cold_tier_t* tier = cold_tier_open(config.data_dir, SYNC_ALWAYS, false);
+        if (!tier) {
+            perror("CalderaDB open for compaction");
+            return 1;
+        }
         bool ok = cold_tier_compact(tier);
         cold_tier_destroy(tier);
         if (!ok) fprintf(stderr, "Compaction failed\n");
@@ -349,7 +365,10 @@ int main(int argc, char** argv) {
     
     calderadb_engine_t* engine = engine_open(config.hot_capacity_bytes, config.data_dir, config.sync_policy, promote);
     if (!engine) {
-        fprintf(stderr, "Failed to create engine\n");
+        if (errno == ENOENT)
+            fprintf(stderr, "CalderaDB store missing. Check the data path and mount. Use --init for a new store.\n");
+        else
+            perror("CalderaDB open store");
         return 1;
     }
     

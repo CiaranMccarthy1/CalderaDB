@@ -12,7 +12,8 @@ struct calderadb_engine {
     pthread_rwlock_t lock; 
 };
 
-calderadb_engine_t* engine_open(size_t hot_capacity, const char* data_dir, sync_policy_t sync_policy, bool promote) {
+static calderadb_engine_t* open_engine(size_t hot_capacity, const char* data_dir,
+                                      sync_policy_t sync_policy, bool promote, bool create) {
     calderadb_engine_t* engine = calloc(1, sizeof(calderadb_engine_t));
     if (!engine) return NULL;
     
@@ -22,10 +23,13 @@ calderadb_engine_t* engine_open(size_t hot_capacity, const char* data_dir, sync_
         return NULL;
     }
     
-    engine->cold = cold_tier_open(data_dir, sync_policy, promote);
+    engine->cold = create ? cold_tier_create(data_dir, sync_policy) :
+                            cold_tier_open(data_dir, sync_policy, promote);
     if (!engine->cold) {
+        int error = errno;
         hot_tier_destroy(engine->hot);
         free(engine);
+        errno = error;
         return NULL;
     }
     
@@ -33,9 +37,14 @@ calderadb_engine_t* engine_open(size_t hot_capacity, const char* data_dir, sync_
     return engine;
 }
 
+calderadb_engine_t* engine_open(size_t hot_capacity, const char* data_dir,
+                               sync_policy_t sync_policy, bool promote) {
+    return open_engine(hot_capacity, data_dir, sync_policy, promote, false);
+}
+
 calderadb_engine_t* engine_create_with_sync_policy(size_t capacity, const char* directory,
                                                     sync_policy_t policy) {
-    return engine_open(capacity, directory, policy, false);
+    return open_engine(capacity, directory, policy, false, true);
 }
 
 calderadb_engine_t* engine_create(size_t hot_capacity, const char* data_dir) {

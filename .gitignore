@@ -13,6 +13,7 @@ CMakeUserPresets.json
 bin/
 build/
 /calderadb-data/
+roadmap.md
 
 # CLion
 #  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
