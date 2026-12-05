@@ -24,7 +24,7 @@ def measure(port, commands):
 
 def start(args, port):
     start_time = time.perf_counter()
-    process = subprocess.Popen(args, stdout=subprocess.DEVNULL)
+    process = subprocess.Popen(args, env={}, stdout=subprocess.DEVNULL)
     while process.poll() is None and time.perf_counter() - start_time < 10:
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=1):
@@ -43,7 +43,8 @@ for policy in ("always", "everysec"):
         probe.close()
         args = ["bin/calderadb", "--data-dir", directory, "--port", str(port),
                 "--hot-capacity", "1", "--sync-policy", policy]
-        subprocess.run([*args, "--init"], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([*args, "--init"], env={}, check=True, stdout=subprocess.DEVNULL)
+        args.append("--allow-unauthenticated")
         process, _ = start(args, port)
         try:
             payload = b"x" * 1024

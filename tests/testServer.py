@@ -21,9 +21,12 @@ def start(directory, port, file_limit=None, env=None, extra=()):
         signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
         resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
 
+    args = ["bin/calderadb", "--data-dir", str(directory), "--port", str(port),
+            "--sync-policy=always", *extra]
+    if env is None:
+        args.append("--allow-unauthenticated")
     return subprocess.Popen(
-        ["bin/calderadb", "--data-dir", str(directory), "--port", str(port),
-         "--sync-policy=always", *extra],
+        args,
         env=TEST_ENV if env is None else env,
         stdout=subprocess.DEVNULL,
         preexec_fn=limit_file_size if file_limit is not None else None,
@@ -62,6 +65,16 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not list(data.iterdir())
     assert maintenance(data, "--init") == 0
     assert maintenance(data, "--init") == 1
+    assert start(data, port, env=TEST_ENV).wait(timeout=5) == 1
+    data.chmod(0o770)
+    assert start(data, port).wait(timeout=5) == 1
+    data.chmod(0o750)
+    for filename in ("data.flux", "index.flux"):
+        path = data / filename
+        assert path.stat().st_mode & 0o777 == 0o600
+        path.chmod(0o644)
+        assert start(data, port).wait(timeout=5) == 1
+        path.chmod(0o600)
 
     server = start(data, port)
     try:
@@ -178,6 +191,8 @@ with tempfile.TemporaryDirectory() as tmp:
         server.terminate()
         assert server.wait(timeout=5) == 0
         assert start(replica, port).wait(timeout=5) == 1
+        assert start(replica, port, env=TEST_ENV, extra=("--promote",)).wait(timeout=5) == 1
+        assert not (replica / "promoted").exists()
         server = start(replica, port, extra=("--promote",))
         with connect(server, port) as client, client.makefile("rb") as replies:
             client.sendall(b"BGET pref-a\n")
@@ -232,6 +247,7 @@ with tempfile.TemporaryDirectory() as tmp:
         port = probe.getsockname()[1]
 
     log.write_bytes(legacy[:-1])
+    log.chmod(0o600)
     assert maintenance(data, "--migrate") == 1
     assert log.read_bytes() == legacy[:-1]
     log.write_bytes(legacy)

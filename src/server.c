@@ -27,6 +27,7 @@ struct tcp_server {
     void* ctx;
     const char* client_token;
     const char* admin_token;
+    bool allow_unauthenticated;
     pthread_cond_t drained;
     const volatile sig_atomic_t* stop_requested;
     int* client_fds;
@@ -109,8 +110,12 @@ void tcp_server_set_tokens(tcp_server_t* server, const char* client, const char*
     server->admin_token = admin;
 }
 
+void tcp_server_allow_unauthenticated(tcp_server_t* server) {
+    server->allow_unauthenticated = true;
+}
+
 static bool token_matches(const char* token, const uint8_t* input, size_t len) {
-    if (!token || strlen(token) != len) return false;
+    if (!token || !len || strlen(token) != len) return false;
     unsigned difference = 0;
     for (size_t i = 0; i < len; i++) difference |= (uint8_t)token[i] ^ input[i];
     return difference == 0;
@@ -225,7 +230,7 @@ static void* client_thread(void* arg) {
     uint8_t buffer[CALDERADB_SCAN_HEADER_LIMIT], input[4096];
     size_t used = 0;
     bool discard = false;
-    bool authenticated = !server->client_token && !server->admin_token;
+    bool authenticated = server->allow_unauthenticated && !server->client_token && !server->admin_token;
     bool administrator = false;
     uint8_t* frame = NULL;
     size_t frame_used = 0;

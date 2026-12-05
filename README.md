@@ -167,6 +167,7 @@ CalderaDB starts with built-in defaults. Command-line options and settings loade
 | `--init` | — | Initialize a new store and exit |
 | `--migrate` | — | Upgrade an offline legacy log to v2 and exit |
 | `--promote` | — | Promote a standby snapshot and start serving |
+| `--allow-unauthenticated` | — | Allow token-free loopback access for local development |
 | `--help, -h` | — | Show command-line help |
 
 ### Configuration Files
@@ -190,15 +191,15 @@ Log sync uses `fdatasync()` on Linux and `F_FULLFSYNC` on macOS.
 # Initialize a new store once
 ./bin/calderadb --init
 
-# Run with default settings (port 9090, 1024 MiB hot-tier budget, everysec sync policy)
-./bin/calderadb
+# Run locally for development without a token
+./bin/calderadb --allow-unauthenticated
 
-# Sync each mutation before acknowledging it
+# Run with the configured environment token and sync each mutation before acknowledging it
 ./bin/calderadb --sync-policy=always
 
 # Initialize a separate store and run it without periodic or per-mutation syncs
 ./bin/calderadb --data-dir ./data --init
-./bin/calderadb --port 6380 --data-dir ./data --sync-policy no
+./bin/calderadb --port 6380 --data-dir ./data --sync-policy no --allow-unauthenticated
 ```
 
 ---
@@ -215,6 +216,13 @@ log in the destination directory before starting the server. The server listens 
 connections. For remote clients, keep the listener on loopback and use an
 authenticated, encrypted proxy or tunnel.
 
+The service user must own the data, backup, and replica directories, and only
+that user may have write permission. CalderaDB creates owner-only data and
+lock files and rejects existing files that grant group or other access. Before
+upgrading or restoring, verify ownership and set the existing `data.flux`,
+`index.flux`, and any role or identity files to mode `0600`. Use a service-owned
+directory with trusted parent paths, including on shared replica storage.
+
 Command lines are limited to 4095 bytes before LF, including any CR.
 `SCAN` lines allow up to 262175 bytes before LF.
 `PING` checks the listener. Use `READY` for write readiness and `STATS` for
@@ -227,10 +235,12 @@ such as append and background sync errors are logged to standard error.
 
 Set `CALDERADB_CLIENT_TOKEN` for data access and `CALDERADB_ADMIN_TOKEN`
 for data access plus online maintenance. Send `AUTH <token>` on each new
-connection before issuing commands. Setting either variable requires
-authentication, including for `PING` and `READY`. With neither variable set,
-loopback clients can use data commands and online maintenance is disabled.
-When configuring both tokens, use distinct, high-entropy values.
+connection before issuing commands, including `PING` and `READY`. The server
+requires at least one token to start. For local development, set neither
+variable and pass `--allow-unauthenticated` to allow data commands on loopback.
+Online maintenance still requires an admin token. Offline initialization,
+migration and compaction do not need a token. When configuring both tokens,
+use distinct, high-entropy values.
 
 ### Binary values, expiration and scans
 
@@ -256,13 +266,14 @@ When configuring both tokens, use distinct, high-entropy values.
 Authenticate with the admin token and send `COMPACT` to reclaim space with
 the server running. Set `CALDERADB_BACKUP_DIR` to an existing, dedicated
 directory and send `BACKUP` to publish a point-in-time `data.flux`. Backup
-refuses to overwrite an existing snapshot. Both commands hold the storage
+refuses to overwrite an existing snapshot or publish to a directory marked
+as a standby or promoted store. Both commands hold the storage
 lock while copying, so writes and disk reads can pause. Allow room for a
 second copy of the live records.
 
 For offline compaction, stop the server and run
 `bin/calderadb --data-dir /path/to/data --compact`. For an offline backup,
-copy the stopped server's data directory to backup storage. To verify either
+copy `data.flux` from the stopped server to backup storage. To verify either
 type of backup, restore the copy into a fresh directory, start a separate
 instance on an unused port, and check a known value and a known deletion. Restore on the same
 byte order. The index is rebuilt from the log.
@@ -277,6 +288,14 @@ publishes a full, synced snapshot on startup and repeats five seconds after
 each attempt. Snapshot copy time can pause writes, and acknowledged mutations
 after the last successful snapshot may be lost. Monitor snapshot age and
 the service log for replication failures.
+
+On the first publish, CalderaDB records the primary's persistent `source.id`
+in the standby marker. Every publish checks that identity under the destination
+lock. Keep `source.id` with that primary across restarts. When cloning or
+restoring into a new primary, copy only `data.flux` and use a fresh standby
+directory. A legacy standby marker has no binding. Stop older publishers
+before upgrading and seed a fresh directory, keeping the previous snapshot
+until the replacement has been verified.
 
 For failover, fence the old primary so clients cannot continue writing to it.
 Start the standby with `bin/calderadb --data-dir /path/to/replica --promote`

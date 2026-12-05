@@ -20,6 +20,8 @@ typedef uint8_t* (*request_handler_fn)(void* ctx, const uint8_t* req, size_t req
 tcp_server_t* tcp_server_create(int port, int max_connections, request_handler_fn handler, void* ctx);
 /* Token strings must outlive the running server. Configure before starting. */
 void tcp_server_set_tokens(tcp_server_t* server, const char* client, const char* admin);
+/* Call before starting to allow token-free access on loopback. */
+void tcp_server_allow_unauthenticated(tcp_server_t* server);
 void tcp_server_destroy(tcp_server_t* server);
 
 /* Run (blocking) */

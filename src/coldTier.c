@@ -30,7 +30,7 @@ struct cold_tier {
     char index_path[256];
     int fd;
     FILE* data_fp;
-    FILE* index_fp;
+    int index_fd;
     hashtable_t* index;
     _Atomic size_t total_bytes;
     _Atomic size_t doc_count;
@@ -149,16 +149,47 @@ static bool sync_directory(const char* path) {
     return ok;
 }
 
-static bool mark_promoted(cold_tier_t* tier, const char* directory);
+static bool check_directory(const char* path) {
+    struct stat st;
+    if (stat(path, &st) != 0) return false;
+    if (S_ISDIR(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 0022)) return true;
+    fprintf(stderr, "CalderaDB directory must be owned by the service user and privately writable: %s\n", path);
+    errno = EACCES;
+    return false;
+}
 
-static bool initialize_log(const char* path, const char* directory) {
+static bool private_file(const char* path, const struct stat* st) {
+    if (S_ISREG(st->st_mode) && st->st_uid == geteuid() && !(st->st_mode & 0077)) return true;
+    fprintf(stderr, "CalderaDB file must be regular and accessible only to its service owner: %s\n", path);
+    errno = EACCES;
+    return false;
+}
+
+static int open_private(const char* path, int flags) {
+    int fd = open(path, flags | O_NOFOLLOW | O_NONBLOCK, 0600);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && private_file(path, &st)) return fd;
+    int error = errno;
+    close(fd);
+    errno = error;
+    return -1;
+}
+
+static bool check_optional_file(const char* path, bool* exists) {
+    struct stat st;
+    *exists = lstat(path, &st) == 0;
+    return *exists ? private_file(path, &st) : errno == ENOENT;
+}
+
+static bool publish_new_file(const char* path, const char* directory, const void* data, size_t size) {
     char tmp_path[264];
     snprintf(tmp_path, sizeof(tmp_path), "%s.XXXXXX", path);
     int fd = mkstemp(tmp_path);
     if (fd < 0) return false;
-    ssize_t written = write(fd, log_magic, LOG_HEADER_SIZE);
-    if (written >= 0 && written != LOG_HEADER_SIZE) errno = EIO;
-    bool ok = written == LOG_HEADER_SIZE && fdatasync(fd) == 0;
+    ssize_t written = size ? write(fd, data, size) : 0;
+    if (written >= 0 && (size_t)written != size) errno = EIO;
+    bool ok = written >= 0 && (size_t)written == size && fdatasync(fd) == 0;
     int error = errno;
     if (close(fd) != 0 && ok) {
         ok = false;
@@ -173,6 +204,20 @@ static bool initialize_log(const char* path, const char* directory) {
     return ok && sync_directory(directory);
 }
 
+static bool initialize_log(cold_tier_t* tier, const char* directory) {
+    char path[sizeof(tier->data_path)];
+    snprintf(path, sizeof(path), "%s/source.id", directory);
+    bool has_identity;
+    if (!check_optional_file(path, &has_identity)) return false;
+    if (has_identity) {
+        fprintf(stderr, "CalderaDB cannot initialize a new store with an existing primary identity: %s\n",
+                directory);
+        errno = EEXIST;
+        return false;
+    }
+    return publish_new_file(tier->data_path, directory, log_magic, LOG_HEADER_SIZE);
+}
+
 typedef enum { OPEN_EXISTING, CREATE_IF_MISSING, INITIALIZE, PROMOTE, MIGRATE } open_mode_t;
 
 static cold_tier_t* open_store(const char* data_dir, sync_policy_t sync_policy, open_mode_t mode) {
@@ -183,6 +228,7 @@ static cold_tier_t* open_store(const char* data_dir, sync_policy_t sync_policy, 
     
     cold_tier_t* tier = calloc(1, sizeof(cold_tier_t));
     if (!tier) return NULL;
+    tier->index_fd = -1;
     
     tier->sync_policy = sync_policy;
     atomic_init(&tier->bytes_since_sync, 0);
@@ -205,39 +251,30 @@ static cold_tier_t* open_store(const char* data_dir, sync_policy_t sync_policy, 
         if ((mkdir(data_dir, 0750) != 0 && errno != EEXIST) ||
             !sync_directory(slash ? (*parent ? parent : "/") : ".")) goto failed;
     }
-    if (!create && stat(tier->data_path, &st) != 0) goto failed;
+    if (!check_directory(data_dir) || (!create && stat(tier->data_path, &st) != 0)) goto failed;
     
     /* Lock before opening the log because snapshot publication can replace it. */
-    tier->index_fp = fopen(tier->index_path, "ab+");
-    if (!tier->index_fp || flock(fileno(tier->index_fp), LOCK_EX | LOCK_NB) != 0) goto failed;
+    tier->index_fd = open_private(tier->index_path, O_RDWR | O_CREAT);
+    if (tier->index_fd < 0 || flock(tier->index_fd, LOCK_EX | LOCK_NB) != 0) goto failed;
 
     char marker_path[sizeof(tier->data_path)];
-    struct stat marker;
+    bool promoted, standby;
     snprintf(marker_path, sizeof(marker_path), "%s/promoted", data_dir);
-    bool promoted = lstat(marker_path, &marker) == 0;
-    if (!promoted && errno != ENOENT) goto failed;
+    if (!check_optional_file(marker_path, &promoted)) goto failed;
     snprintf(marker_path, sizeof(marker_path), "%s/standby", data_dir);
-    bool standby = lstat(marker_path, &marker) == 0;
-    if (!standby && errno != ENOENT) goto failed;
+    if (!check_optional_file(marker_path, &standby)) goto failed;
     if ((standby && !promoted && mode != PROMOTE) || (mode == PROMOTE && !standby) ||
         (mode == INITIALIZE && promoted)) {
         errno = EINVAL;
         goto failed;
     }
 
-    if (mode == INITIALIZE && !initialize_log(tier->data_path, data_dir)) goto failed;
-    int fd = open(tier->data_path, O_RDWR | O_APPEND | O_NONBLOCK);
+    if (mode == INITIALIZE && !initialize_log(tier, data_dir)) goto failed;
+    int fd = open_private(tier->data_path, O_RDWR | O_APPEND);
     if (fd < 0 && errno == ENOENT && mode == CREATE_IF_MISSING && !promoted &&
-        initialize_log(tier->data_path, data_dir))
-        fd = open(tier->data_path, O_RDWR | O_APPEND | O_NONBLOCK);
+        initialize_log(tier, data_dir))
+        fd = open_private(tier->data_path, O_RDWR | O_APPEND);
     if (fd < 0) goto failed;
-    int status = fstat(fd, &st);
-    if (status != 0 || !S_ISREG(st.st_mode)) {
-        int error = status != 0 ? errno : EINVAL;
-        close(fd);
-        errno = error;
-        goto failed;
-    }
     tier->data_fp = fdopen(fd, "ab+");
     if (!tier->data_fp) {
         int error = errno;
@@ -263,7 +300,11 @@ static cold_tier_t* open_store(const char* data_dir, sync_policy_t sync_policy, 
         }
         tier->legacy = true;
     }
-    if (!cold_tier_recover(tier) || (mode == PROMOTE && !mark_promoted(tier, data_dir))) goto failed;
+    if (!cold_tier_recover(tier)) goto failed;
+    if (mode == PROMOTE && !promoted) {
+        snprintf(marker_path, sizeof(marker_path), "%s/promoted", data_dir);
+        if (!publish_new_file(marker_path, data_dir, NULL, 0)) goto failed;
+    }
     
     /* Spawn background sync thread for SYNC_EVERYSEC */
     if (tier->sync_policy == SYNC_EVERYSEC) {
@@ -337,7 +378,7 @@ void cold_tier_destroy(cold_tier_t* tier) {
         hashtable_destroy(tier->index);
     }
     if (tier->data_fp) fclose(tier->data_fp);
-    if (tier->index_fp) fclose(tier->index_fp);
+    if (tier->index_fd >= 0) close(tier->index_fd);
     pthread_mutex_destroy(&tier->write_lock);
     free(tier);
 }
@@ -722,40 +763,90 @@ failed:
     return false;
 }
 
-static bool write_marker(const char* path, const char* directory) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW, 0600);
+enum { SOURCE_ID_SIZE = 16 };
+
+static bool read_source_id(const char* path, uint8_t id[SOURCE_ID_SIZE]) {
+    int fd = open_private(path, O_RDONLY);
     if (fd < 0) return false;
-    bool ok = fdatasync(fd) == 0;
+    uint8_t data[SOURCE_ID_SIZE + 1];
+    ssize_t size = read(fd, data, sizeof(data));
+    int error = errno;
     close(fd);
-    return ok && sync_directory(directory);
+    if (size != SOURCE_ID_SIZE) {
+        errno = size < 0 ? error : EINVAL;
+        return false;
+    }
+    memcpy(id, data, SOURCE_ID_SIZE);
+    return true;
+}
+
+static bool primary_id(cold_tier_t* tier, uint8_t id[SOURCE_ID_SIZE]) {
+    char directory[sizeof(tier->data_path)];
+    strcpy(directory, tier->data_path);
+    *strrchr(directory, '/') = '\0';
+    const char* dir = *directory ? directory : "/";
+    char path[sizeof(tier->data_path)];
+    strcpy(path, tier->data_path);
+    strcpy(strrchr(path, '/'), "/source.id");
+    if (read_source_id(path, id)) return sync_directory(dir);
+    return errno == ENOENT && getentropy(id, SOURCE_ID_SIZE) == 0 &&
+           publish_new_file(path, dir, id, SOURCE_ID_SIZE);
+}
+
+/* Destination and primary locks cover the binding and the snapshot publication. */
+static bool bind_standby(cold_tier_t* tier, const char* directory, const char* snapshot) {
+    char path[sizeof(tier->data_path)];
+    bool exists;
+    if (!check_optional_file(snapshot, &exists)) return false;
+
+    snprintf(path, sizeof(path), "%s/standby", directory);
+    uint8_t bound[SOURCE_ID_SIZE], source[SOURCE_ID_SIZE];
+    bool has_binding = read_source_id(path, bound);
+    if (!has_binding && errno != EINVAL && errno != ENOENT) return false;
+    if (!has_binding && (errno == EINVAL || exists)) {
+        fprintf(stderr, "CalderaDB cannot verify replica ownership. Use a fresh replica directory: %s\n",
+                directory);
+        errno = EINVAL;
+        return false;
+    }
+    if (!primary_id(tier, source)) return false;
+    if (!has_binding) return publish_new_file(path, directory, source, sizeof(source));
+    if (memcmp(bound, source, sizeof(bound)) == 0) return sync_directory(directory);
+
+    fprintf(stderr, "CalderaDB replica is bound to another primary: %s\n", directory);
+    errno = EACCES;
+    return false;
 }
 
 static bool rewrite_log(cold_tier_t* tier, const char* backup_dir, bool replace_backup) {
     if (!tier) return false;
     pthread_mutex_lock(&tier->write_lock);
     bool ok = false;
-    int replica_lock = -1;
+    int destination_lock = -1;
     char target[sizeof(tier->data_path)];
     if (backup_dir) {
         int n = snprintf(target, sizeof(target), "%s/data.flux", backup_dir);
-        if (!*backup_dir || n < 0 || (size_t)n >= sizeof(target)) goto done;
-        if (replace_backup) {
-            char lock_path[sizeof(target)];
-            n = snprintf(lock_path, sizeof(lock_path), "%s/index.flux", backup_dir);
-            if (n < 0 || (size_t)n >= sizeof(lock_path)) goto done;
-            replica_lock = open(lock_path, O_WRONLY | O_CREAT | O_NOFOLLOW, 0600);
-            if (replica_lock < 0 || flock(replica_lock, LOCK_EX | LOCK_NB) != 0) goto done;
-            n = snprintf(lock_path, sizeof(lock_path), "%s/promoted", backup_dir);
-            struct stat marker;
-            if (n < 0 || (size_t)n >= sizeof(lock_path) ||
-                lstat(lock_path, &marker) == 0 || errno != ENOENT) goto done;
-            n = snprintf(lock_path, sizeof(lock_path), "%s/standby", backup_dir);
-            if (n < 0 || (size_t)n >= sizeof(lock_path)) goto done;
-            if (lstat(lock_path, &marker) != 0) {
-                if (errno != ENOENT || lstat(target, &marker) == 0 || errno != ENOENT ||
-                    !write_marker(lock_path, backup_dir)) goto done;
-            }
+        if (!*backup_dir || n < 0 || (size_t)n >= sizeof(target)) {
+            errno = EINVAL;
+            goto done;
+        }
+        if (!check_directory(backup_dir)) goto done;
+        char path[sizeof(target)];
+        n = snprintf(path, sizeof(path), "%s/index.flux", backup_dir);
+        if (n < 0 || (size_t)n >= sizeof(path)) goto done;
+        destination_lock = open_private(path, O_RDWR | O_CREAT);
+        if (destination_lock < 0 || flock(destination_lock, LOCK_EX | LOCK_NB) != 0) goto done;
 
+        bool promoted;
+        snprintf(path, sizeof(path), "%s/promoted", backup_dir);
+        if (!check_optional_file(path, &promoted)) goto done;
+        if (promoted) goto done;
+        if (replace_backup) {
+            if (!bind_standby(tier, backup_dir, target)) goto done;
+        } else {
+            bool standby;
+            snprintf(path, sizeof(path), "%s/standby", backup_dir);
+            if (!check_optional_file(path, &standby) || standby) goto done;
         }
     } else {
         strcpy(target, tier->data_path);
@@ -849,7 +940,7 @@ cleanup_iter:
         unlink(tmp_path);
     }
 done:
-    if (replica_lock >= 0) close(replica_lock);
+    if (destination_lock >= 0) close(destination_lock);
     pthread_mutex_unlock(&tier->write_lock);
     return ok;
 }
@@ -860,14 +951,6 @@ bool cold_tier_compact(cold_tier_t* tier) {
 
 bool cold_tier_backup(cold_tier_t* tier, const char* directory) {
     return directory && rewrite_log(tier, directory, false);
-}
-
-static bool mark_promoted(cold_tier_t* tier, const char* directory) {
-    if (!tier || !directory) return false;
-    char path[sizeof(tier->data_path)];
-    int n = snprintf(path, sizeof(path), "%s/promoted", directory);
-    if (n < 0 || (size_t)n >= sizeof(path)) return false;
-    return write_marker(path, directory);
 }
 
 bool cold_tier_replicate(cold_tier_t* tier, const char* directory) {

@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <assert.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <time.h>
@@ -266,6 +267,54 @@ void test_cold_tier_sync_no_and_partial_recovery() {
     printf("PASSED\n");
 }
 
+void test_replica_primary_binding(void) {
+    printf("test_replica_primary_binding... ");
+    cleanup_test_dir();
+    assert(mkdir(TEST_DIR, 0700) == 0);
+    assert(mkdir(TEST_DIR "/replica", 0700) == 0);
+    cold_tier_t* first = cold_tier_create(TEST_DIR "/first", SYNC_ALWAYS);
+    cold_tier_t* other = cold_tier_create(TEST_DIR "/other", SYNC_ALWAYS);
+    assert(first && other);
+
+    document_t* original = document_create("key", (const uint8_t*)"first", 5);
+    document_t* replacement = document_create("key", (const uint8_t*)"other", 5);
+    assert(original && replacement);
+    assert(cold_tier_append(first, original) && cold_tier_append(other, replacement));
+    FILE* legacy_marker = fopen(TEST_DIR "/replica/standby", "wb");
+    assert(legacy_marker && fchmod(fileno(legacy_marker), 0600) == 0 && fclose(legacy_marker) == 0);
+    assert(!cold_tier_replicate(first, TEST_DIR "/replica"));
+    assert(!cold_tier_backup(other, TEST_DIR "/replica"));
+    assert(access(TEST_DIR "/replica/data.flux", F_OK) == -1);
+    assert(unlink(TEST_DIR "/replica/standby") == 0);
+
+    assert(cold_tier_replicate(first, TEST_DIR "/replica"));
+    struct stat published, unchanged;
+    assert(stat(TEST_DIR "/replica/data.flux", &published) == 0);
+    assert(!cold_tier_replicate(other, TEST_DIR "/replica"));
+    assert(stat(TEST_DIR "/replica/data.flux", &unchanged) == 0);
+    assert(published.st_ino == unchanged.st_ino);
+    cold_tier_destroy(other);
+    assert(unlink(TEST_DIR "/other/data.flux") == 0);
+    assert(!cold_tier_initialize(TEST_DIR "/other"));
+    assert(access(TEST_DIR "/other/data.flux", F_OK) == -1);
+    cold_tier_destroy(first);
+
+    first = cold_tier_open(TEST_DIR "/first", SYNC_ALWAYS, false);
+    assert(first && cold_tier_replicate(first, TEST_DIR "/replica"));
+    cold_tier_t* replica = cold_tier_open(TEST_DIR "/replica", SYNC_ALWAYS, true);
+    assert(replica && !cold_tier_replicate(first, TEST_DIR "/replica"));
+    document_t* restored = cold_tier_read(replica, &original->id);
+    assert(restored && restored->payload.len == 5 && memcmp(restored->payload.data, "first", 5) == 0);
+    document_free(restored);
+    document_free(original);
+    document_free(replacement);
+    cold_tier_destroy(replica);
+    assert(!cold_tier_replicate(first, TEST_DIR "/replica"));
+    cold_tier_destroy(first);
+    cleanup_test_dir();
+    printf("PASSED\n");
+}
+
 int main() {
     test_cold_tier_append_and_read();
     test_cold_tier_checksum_verification();
@@ -274,6 +323,7 @@ int main() {
     test_cold_tier_sync_always();
     test_cold_tier_sync_everysec();
     test_cold_tier_sync_no_and_partial_recovery();
+    test_replica_primary_binding();
     printf("All cold tier tests passed!\n");
     return 0;
 }

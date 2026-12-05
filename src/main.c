@@ -288,6 +288,7 @@ static void print_usage(const char* prog) {
     printf("  --compact                     Compact the data directory and exit\n");
     printf("  --init                        Initialize a new data directory and exit\n");
     printf("  --migrate                     Upgrade an offline legacy log to v2 and exit\n");
+    printf("  --allow-unauthenticated       Allow token-free access for local development\n");
     printf("  --config <path>               Load configuration file\n");
     printf("  --help, -h                    Show this help message\n");
 }
@@ -306,6 +307,7 @@ int main(int argc, char** argv) {
     bool promote = false;
     bool initialize = false;
     bool migrate = false;
+    bool allow_unauthenticated = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
@@ -320,6 +322,8 @@ int main(int argc, char** argv) {
             initialize = true;
         } else if (strcmp(argv[i], "--migrate") == 0) {
             migrate = true;
+        } else if (strcmp(argv[i], "--allow-unauthenticated") == 0) {
+            allow_unauthenticated = true;
         } else if (strcmp(argv[i], "--data-dir") == 0 && i + 1 < argc) {
             if (strlen(argv[++i]) >= sizeof(config.data_dir)) goto invalid;
             strcpy(config.data_dir, argv[i]);
@@ -358,6 +362,16 @@ int main(int argc, char** argv) {
         return ok ? 0 : 1;
     }
 
+    const char* client_token = getenv("CALDERADB_CLIENT_TOKEN");
+    const char* admin_token = getenv("CALDERADB_ADMIN_TOKEN");
+    if ((client_token && !*client_token) || (admin_token && !*admin_token) ||
+        (client_token && admin_token && strcmp(client_token, admin_token) == 0) ||
+        (allow_unauthenticated && (client_token || admin_token))) goto invalid;
+    if (!client_token && !admin_token && !allow_unauthenticated) {
+        fprintf(stderr, "CalderaDB requires a client or admin token. Use --allow-unauthenticated for local development.\n");
+        return 1;
+    }
+
     printf("Data directory: %s\n", config.data_dir);
     printf("Port: %d\n", config.port);
     printf("Hot tier capacity: %zu MB\n", config.hot_capacity_bytes / (1024 * 1024));
@@ -380,15 +394,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     
-    const char* client_token = getenv("CALDERADB_CLIENT_TOKEN");
-    const char* admin_token = getenv("CALDERADB_ADMIN_TOKEN");
-    if ((client_token && !*client_token) || (admin_token && !*admin_token) ||
-        (client_token && admin_token && strcmp(client_token, admin_token) == 0)) {
-        tcp_server_destroy(server);
-        engine_destroy(engine);
-        goto invalid;
-    }
     tcp_server_set_tokens(server, client_token, admin_token);
+    if (allow_unauthenticated) tcp_server_allow_unauthenticated(server);
 
     printf("Server running on port %d\n", config.port);
     printf("Press Ctrl+C to stop\n");
