@@ -18,6 +18,7 @@ typedef struct cold_tier cold_tier_t;
 
 #define CALDERADB_DEFAULT_DISK_BUDGET (UINT64_C(65536) * 1024 * 1024)
 #define CALDERADB_DEFAULT_INDEX_BUDGET (128 * 1024 * 1024)
+#define CALDERADB_DATA_DIR_MAX 244
 typedef struct {
     uint64_t disk_bytes;
     size_t index_bytes;
@@ -32,6 +33,8 @@ cold_tier_t* cold_tier_open_with_limits(const char* directory, sync_policy_t pol
 bool cold_tier_initialize(const char* directory);
 bool cold_tier_migrate(const char* directory);
 bool cold_tier_migrate_with_limits(const char* directory, const cold_tier_limits_t* limits);
+/* Releases the tier and reports whether its data was synced and closed successfully. */
+bool cold_tier_close(cold_tier_t* tier);
 void cold_tier_destroy(cold_tier_t* tier);
 
 /* Core operations */

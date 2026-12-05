@@ -31,6 +31,8 @@ calderadb_engine_t* engine_create_with_sync_policy(size_t hot_capacity, const ch
 calderadb_engine_t* engine_open(size_t capacity, const char* directory, sync_policy_t policy, bool promote);
 calderadb_engine_t* engine_open_with_limits(size_t capacity, const char* directory, sync_policy_t policy,
                                            bool promote, const cold_tier_limits_t* limits);
+/* Releases the engine and reports the result of closing its storage. */
+bool engine_close(calderadb_engine_t* engine);
 void engine_destroy(calderadb_engine_t* engine);
 
 // Core operations

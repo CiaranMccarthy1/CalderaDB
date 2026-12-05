@@ -230,7 +230,7 @@ typedef enum { OPEN_EXISTING, CREATE_IF_MISSING, INITIALIZE, PROMOTE, MIGRATE } 
 
 static cold_tier_t* open_store(const char* data_dir, sync_policy_t sync_policy, open_mode_t mode,
                                const cold_tier_limits_t* limits) {
-    if (!data_dir || !*data_dir || strlen(data_dir) + sizeof("/index.flux") > 256) {
+    if (!data_dir || !*data_dir || strlen(data_dir) > CALDERADB_DATA_DIR_MAX) {
         errno = EINVAL;
         return NULL;
     }
@@ -362,8 +362,7 @@ cold_tier_t* cold_tier_create(const char* directory, sync_policy_t policy) {
 bool cold_tier_initialize(const char* directory) {
     cold_tier_t* tier = open_store(directory, SYNC_ALWAYS, INITIALIZE, NULL);
     if (!tier) return false;
-    cold_tier_destroy(tier);
-    return true;
+    return cold_tier_close(tier);
 }
 
 bool cold_tier_migrate(const char* directory) {
@@ -375,22 +374,35 @@ bool cold_tier_migrate_with_limits(const char* directory, const cold_tier_limits
     if (!tier) return false;
     bool ok = !tier->legacy || cold_tier_compact(tier);
     int error = errno;
-    cold_tier_destroy(tier);
-    errno = error;
-    return ok;
+    bool closed = cold_tier_close(tier);
+    if (!ok) errno = error;
+    return ok && closed;
 }
 
-void cold_tier_destroy(cold_tier_t* tier) {
-    if (!tier) return;
+bool cold_tier_close(cold_tier_t* tier) {
+    if (!tier) return true;
     
     if (tier->sync_policy == SYNC_EVERYSEC && tier->sync_thread_running) {
         tier->sync_thread_running = 0;
         pthread_join(tier->sync_thread, NULL);
     }
     
+    int error = 0;
     if (tier->data_fp) {
-        if (fflush(tier->data_fp) != 0 || fdatasync(tier->fd) != 0)
+        if (fflush(tier->data_fp) != 0) error = errno;
+        int rc;
+        do {
+            rc = fdatasync(tier->fd);
+        } while (rc != 0 && errno == EINTR);
+        if (rc != 0 && !error) error = errno;
+        if (error) {
+            errno = error;
             perror("CalderaDB shutdown sync");
+        }
+        if (fclose(tier->data_fp) != 0 && !error) {
+            error = errno;
+            perror("CalderaDB shutdown close");
+        }
     }
     
     if (tier->index) {
@@ -405,10 +417,15 @@ void cold_tier_destroy(cold_tier_t* tier) {
         }
         hashtable_destroy(tier->index);
     }
-    if (tier->data_fp) fclose(tier->data_fp);
     if (tier->index_fd >= 0) close(tier->index_fd);
     pthread_mutex_destroy(&tier->write_lock);
     free(tier);
+    if (error) errno = error;
+    return error == 0;
+}
+
+void cold_tier_destroy(cold_tier_t* tier) {
+    cold_tier_close(tier);
 }
 
 static size_t payload_size(uint32_t length) {

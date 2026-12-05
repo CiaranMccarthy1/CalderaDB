@@ -329,7 +329,7 @@ int main(int argc, char** argv) {
             print_usage(argv[0]);
             return 0;
         } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
-            if (!config_load(argv[++i], &config)) goto invalid;
+            if (!config_load(argv[++i], &config)) return 1;
         } else if (strcmp(argv[i], "--promote") == 0) {
             promote = true;
         } else if (strcmp(argv[i], "--compact") == 0) {
@@ -341,7 +341,7 @@ int main(int argc, char** argv) {
         } else if (strcmp(argv[i], "--allow-unauthenticated") == 0) {
             allow_unauthenticated = true;
         } else if (strcmp(argv[i], "--data-dir") == 0 && i + 1 < argc) {
-            if (strlen(argv[++i]) >= sizeof(config.data_dir)) goto invalid;
+            if (strlen(argv[++i]) > CALDERADB_DATA_DIR_MAX) goto invalid;
             strcpy(config.data_dir, argv[i]);
         } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
             if (!config_parse_number(argv[++i], 65535, &config.port)) goto invalid;
@@ -385,9 +385,9 @@ int main(int argc, char** argv) {
             return 1;
         }
         bool ok = cold_tier_compact(tier);
-        cold_tier_destroy(tier);
+        bool closed = cold_tier_close(tier);
         if (!ok) fprintf(stderr, "Compaction failed\n");
-        return ok ? 0 : 1;
+        return ok && closed ? 0 : 1;
     }
 
     const char* client_token = getenv("CALDERADB_CLIENT_TOKEN");
@@ -452,7 +452,7 @@ int main(int argc, char** argv) {
 
     /* Cleanup */
     tcp_server_destroy(server);
-    engine_destroy(engine);
+    if (!engine_close(engine)) return 1;
     
     printf("Shutdown complete.\n");
     return 0;

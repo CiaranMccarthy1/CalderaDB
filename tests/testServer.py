@@ -1,12 +1,15 @@
+import errno
 import os
 from contextlib import ExitStack
 import resource
 import select
+import shlex
 import shutil
 import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -425,3 +428,85 @@ with tempfile.TemporaryDirectory() as tmp:
         assert server.wait(timeout=5) == 0
 
 print("TCP timeout, overload, and rejected binary header checks passed")
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    directory = Path(tmp)
+    config = directory / "caldera.conf"
+    fallback = directory / "fallback"
+    data = directory / "store = one"
+    command = ["bin/calderadb", "--data-dir", str(fallback), "--config", str(config), "--init"]
+    config.write_bytes(b" \t# " + b"x" * 512 + b"\r\n\r\n"
+                       b"\t data_dir = " + os.fsencode(data) + b" \t\r\n"
+                       b"\t sync_policy = no" + b" " * 512)
+    subprocess.run(command, env=TEST_ENV, stdout=subprocess.DEVNULL, check=True, timeout=5)
+    assert (data / "data.flux").exists()
+    assert not fallback.exists()
+
+    for line, reason in (
+        (b"data_dr=mistyped", b"unknown setting"),
+        (b"port 9090", b"expected key=value"),
+        (b"=9090", b"missing setting name"),
+        (b"port=70000", b"invalid value"),
+        (b"sync_policy=everysecond", b"invalid value"),
+        (b"data_dir=" + b"x" * 512, b"invalid value"),
+        (b"eviction_x=4294967296", b"invalid value"),
+        (b"reply_timeout_ms=10\x00trailing", b"embedded NUL"),
+    ):
+        config.write_bytes(b"# metadata\nport=9090\n" + line + b"\n")
+        result = subprocess.run(command, env=TEST_ENV, capture_output=True, timeout=5)
+        assert result.returncode == 1
+        assert os.fsencode(config) + b":3: " + reason in result.stderr
+        assert not fallback.exists()
+
+print("Configuration parsing and diagnostics checks passed")
+
+
+if sys.platform == "linux":
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        data = directory / "data"
+        assert maintenance(data, "--init") == 0
+        library = directory / "fail_sync.so"
+        subprocess.run(
+            [*shlex.split(os.environ.get("CC") or "cc"), "-shared", "-fPIC",
+             "-x", "c", "-", "-o", str(library)],
+            input=b"""
+#include <errno.h>
+int fdatasync(int fd) {
+    (void)fd;
+    static int calls;
+    errno = calls++ == 0 ? EINTR : EIO;
+    return -1;
+}
+""",
+            check=True, timeout=10,
+        )
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        # With background and per-write sync disabled, only final shutdown calls fdatasync.
+        asan = ":".join(filter(None, (TEST_ENV.get("ASAN_OPTIONS"), "verify_asan_link_order=0")))
+        env = dict(TEST_ENV, LD_PRELOAD=str(library),
+                   ASAN_OPTIONS=asan)
+        server = subprocess.Popen(
+            ["bin/calderadb", "--data-dir", str(data), "--port", str(port),
+             "--sync-policy=no", "--allow-unauthenticated"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            with connect(server, port) as client, client.makefile("rb") as replies:
+                client.sendall(b"SET last-write value\n")
+                assert replies.readline() == b"+OK\r\n"
+            server.terminate()
+            stdout, stderr = server.communicate(timeout=5)
+            assert server.returncode == 1
+            assert b"CalderaDB shutdown sync" in stderr
+            assert os.strerror(errno.EIO).encode() in stderr  # EIO after retrying EINTR.
+            assert b"Shutdown complete." not in stdout
+        finally:
+            if server.poll() is None:
+                server.kill()
+                server.communicate(timeout=5)
+
+    print("Final-sync failure exit status check passed")

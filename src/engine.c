@@ -58,12 +58,19 @@ calderadb_engine_t* engine_create(size_t hot_capacity, const char* data_dir) {
     return engine_create_with_sync_policy(hot_capacity, data_dir, SYNC_EVERYSEC);
 }
 
-void engine_destroy(calderadb_engine_t* engine) {
-    if (!engine) return;
+bool engine_close(calderadb_engine_t* engine) {
+    if (!engine) return true;
     hot_tier_destroy(engine->hot);
-    cold_tier_destroy(engine->cold);
+    bool ok = cold_tier_close(engine->cold);
+    int error = errno;
     pthread_rwlock_destroy(&engine->lock);
     free(engine);
+    if (!ok) errno = error;
+    return ok;
+}
+
+void engine_destroy(calderadb_engine_t* engine) {
+    engine_close(engine);
 }
 
 document_t* engine_get(calderadb_engine_t* engine, const char* key) {

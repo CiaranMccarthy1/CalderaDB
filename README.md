@@ -181,6 +181,10 @@ Configuration files accept `key=value` lines for `port`, `data_dir`,
 `max_connections`, and `sync_policy`. The memory and disk settings use MiB.
 The config file also accepts the timeout settings listed below.
 
+Whitespace around the key and value is trimmed. Empty lines and lines whose
+first non-whitespace character is `#` are ignored. Unknown keys and malformed
+settings fail startup with the filename and line number.
+
 ### Cold Tier Durability Policies (`--sync-policy`)
 
 | Policy | Sync behavior |
@@ -213,7 +217,8 @@ Log sync uses `fdatasync()` on Linux and `F_FULLFSYNC` on macOS.
 ## Operating a single instance
 
 On normal shutdown, `SIGINT` and `SIGTERM` stop the listener, drain the
-connection workers, and trigger a final log sync attempt.
+connection workers, and sync the log. If the final sync or log close fails,
+CalderaDB logs the error and exits with status 1.
 
 Use an explicitly provisioned directory on persistent local storage with
 `--data-dir`. Run `--init` once after mounting the volume. Normal startup and
