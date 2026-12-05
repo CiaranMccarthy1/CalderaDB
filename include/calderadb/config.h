@@ -5,12 +5,14 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "calderadb/cold/coldTier.h"
+#include "calderadb/network/server.h"
 
 typedef struct {
     int port;
     size_t hot_capacity_bytes;
     cold_tier_limits_t storage_limits;
     int max_connections;
+    tcp_server_timeouts_t timeouts;
     uint32_t eviction_x;
     uint64_t eviction_y;
     char data_dir[256];

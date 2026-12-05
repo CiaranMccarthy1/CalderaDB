@@ -318,3 +318,110 @@ with tempfile.TemporaryDirectory() as tmp:
         assert server.wait(timeout=5) == 0
 
 print("TCP disk and upload capacity checks passed")
+
+
+def expect_closed(read):
+    try:
+        assert read(1) == b""
+    except ConnectionResetError:
+        pass
+
+
+def authenticate(client):
+    client.sendall(b"AUTH deadline-token\n")
+    with client.makefile("rb") as replies:
+        assert replies.readline() == b"+OK\r\n"
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    data = Path(tmp) / "data"
+    config = Path(tmp) / "timeouts.conf"
+    config.write_text("max_connections=1\nauth_timeout_ms=800\nframe_timeout_ms=900\n"
+                      "idle_timeout_ms=1800\nreply_timeout_ms=400\n")
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    assert maintenance(data, "--init") == 0
+    env = dict(TEST_ENV, CALDERADB_CLIENT_TOKEN="deadline-token")
+    server = start(data, port, env=env, extra=("--config", str(config)))
+    try:
+        with connect(server, port) as client, client.makefile("rb") as replies:
+            client.sendall(b"PING\n")
+            assert replies.readline() == b"-ERR authentication required\r\n"
+            with connect(server, port) as extra, extra.makefile("rb") as overload:
+                assert overload.readline() == b"-ERR server busy\r\n"
+                expect_closed(overload.read)
+            time.sleep(0.3)
+            client.sendall(b"AUTH wrong\n")
+            assert replies.readline() == b"-ERR authentication failed\r\n"
+            client.settimeout(0.65)
+            expect_closed(replies.read)
+
+        with connect(server, port) as client:
+            authenticate(client)
+            client.settimeout(2.5)
+            expect_closed(client.recv)
+
+        with connect(server, port) as client:
+            authenticate(client)
+            client.sendall(b"PI")
+            time.sleep(0.4)
+            client.sendall(b"N")
+            client.settimeout(0.75)
+            expect_closed(client.recv)
+
+        with connect(server, port) as client:
+            authenticate(client)
+            client.sendall(b"BSET partial ")
+            time.sleep(0.4)
+            client.sendall(b"4\nab")
+            client.settimeout(0.75)
+            expect_closed(client.recv)
+
+        with connect(server, port) as client, client.makefile("rb") as replies:
+            authenticate(client)
+            client.sendall(b"BGET partial\nBSET bulk 1048576\n" + b"x" * 1048576)
+            assert replies.readline() == b"-NOT_FOUND\r\n"
+            assert replies.readline() == b"+OK\r\n"
+
+        for header in (
+            b"BSET " + b"k" * 4096 + b" 0\n",
+            b"BSET key \x00\n",
+            b"BSET\x00 key 0\n",
+            b"BSET\n",
+            b"BSET\tkey 0\n",
+            b"BSET key invalid\n",
+        ):
+            with connect(server, port) as client, client.makefile("rb") as replies:
+                authenticate(client)
+                client.sendall(header + b"PING\n")
+                assert replies.readline() == b"-ERR invalid or unauthorized binary frame\r\n"
+                client.settimeout(0.65)
+                expect_closed(replies.read)
+
+        with socket.socket() as stalled:
+            stalled.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+            stalled.settimeout(2)
+            stalled.connect(("127.0.0.1", port))
+            authenticate(stalled)
+            stalled.sendall(b"BGET bulk\n" * 8)
+            with stalled.makefile("rb") as replies:
+                assert replies.readline() == b"$1048576\r\n"
+
+            end = time.monotonic() + 1.4
+            while time.monotonic() < end:
+                with connect(server, port) as client:
+                    readable, _, _ = select.select([client], [], [], 0.05)
+                    if not readable:
+                        authenticate(client)
+                        break
+                    with client.makefile("rb") as replies:
+                        assert replies.readline() == b"-ERR server busy\r\n"
+                    time.sleep(0.025)
+            else:
+                raise AssertionError("reply timeout did not release stalled client slot")
+    finally:
+        server.terminate()
+        assert server.wait(timeout=5) == 0
+
+print("TCP timeout, overload, and rejected binary header checks passed")

@@ -424,6 +424,7 @@ int main(int argc, char** argv) {
     }
     
     tcp_server_set_tokens(server, client_token, admin_token);
+    tcp_server_set_timeouts(server, config.timeouts);
     if (allow_unauthenticated) tcp_server_allow_unauthenticated(server);
 
     printf("Server running on port %d\n", config.port);

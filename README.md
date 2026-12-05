@@ -179,6 +179,7 @@ CalderaDB starts with built-in defaults. Command-line options and settings loade
 Configuration files accept `key=value` lines for `port`, `data_dir`,
 `hot_capacity_mb`, `disk_budget_mb`, `index_budget_mb`, `max_record_mb`,
 `max_connections`, and `sync_policy`. The memory and disk settings use MiB.
+The config file also accepts the timeout settings listed below.
 
 ### Cold Tier Durability Policies (`--sync-policy`)
 
@@ -284,12 +285,28 @@ Online maintenance still requires an admin token. Offline initialization,
 migration and compaction do not need a token. When configuring both tokens,
 use distinct, high-entropy values.
 
+### Connection timeouts
+
+| Config key | Default | Time measured |
+| :--- | :--- | :--- |
+| `auth_timeout_ms` | `5000` | From accepting a connection until successful authentication |
+| `frame_timeout_ms` | `10000` | From processing the first byte of a request through its complete line and any binary body |
+| `idle_timeout_ms` | `60000` | Waiting for the first byte of the next request, including the first request after connect |
+| `reply_timeout_ms` | `5000` | From when a reply is ready until it has been sent |
+
+Timeouts are positive milliseconds. Failed authentication and partial socket
+progress leave the current deadline in place. A timeout closes the connection.
+Reply timing covers the socket write, while storage operations still use their
+normal execution path. When all workers are occupied, the server attempts a
+nonblocking `-ERR server busy` reply before closing the new connection.
+
 ### Binary values, expiration and scans
 
 - `BSET <key> <length>\n` takes exactly that many raw bytes immediately
   after the header. There is no trailing separator. The maximum is 1 MiB.
-  The reply is `+OK\r\n` on success. An invalid or unauthorized binary
-  header that passes line framing closes the connection.
+  The reply is `+OK\r\n` on success. A rejected or unauthorized `BSET`
+  header closes the connection, including overlong headers and headers
+  containing NUL. Reconnect before sending another command.
 - `BGET <key>\n` replies with `$<length>\r\n` followed by exactly that many
   raw bytes, or an ordinary error line.
 - `EXPIRE <key> <seconds>\n` persists an expiration deadline in the disk log.

@@ -1,11 +1,11 @@
 #include "calderadb/config.h"
-#include "calderadb/network/server.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <errno.h>
+#include <limits.h>
 
 sync_policy_t config_parse_sync_policy(const char* str) {
     if (!str) return SYNC_EVERYSEC;
@@ -82,6 +82,14 @@ bool config_load(const char* filename, calderadb_config_t* cfg) {
         } else if (strcmp(key, "max_connections") == 0) {
             if (!config_parse_number(value, CALDERADB_MAX_CONNECTIONS, &cfg->max_connections))
                 goto invalid;
+        } else if (strcmp(key, "auth_timeout_ms") == 0) {
+            if (!config_parse_number(value, INT_MAX, &cfg->timeouts.auth_ms)) goto invalid;
+        } else if (strcmp(key, "frame_timeout_ms") == 0) {
+            if (!config_parse_number(value, INT_MAX, &cfg->timeouts.frame_ms)) goto invalid;
+        } else if (strcmp(key, "idle_timeout_ms") == 0) {
+            if (!config_parse_number(value, INT_MAX, &cfg->timeouts.idle_ms)) goto invalid;
+        } else if (strcmp(key, "reply_timeout_ms") == 0) {
+            if (!config_parse_number(value, INT_MAX, &cfg->timeouts.reply_ms)) goto invalid;
         } else if (strcmp(key, "eviction_x") == 0) {
             cfg->eviction_x = atoi(value);
         } else if (strcmp(key, "eviction_y") == 0) {
@@ -112,6 +120,7 @@ void config_init_default(calderadb_config_t* cfg) {
         CALDERADB_DEFAULT_DISK_BUDGET, CALDERADB_DEFAULT_INDEX_BUDGET, CALDERADB_BINARY_LIMIT,
     };
     cfg->max_connections = CALDERADB_MAX_CONNECTIONS;
+    cfg->timeouts = CALDERADB_DEFAULT_TIMEOUTS;
     cfg->eviction_x = 5;
     cfg->eviction_y = 60000;
     strcpy(cfg->data_dir, "./calderadb-data");
