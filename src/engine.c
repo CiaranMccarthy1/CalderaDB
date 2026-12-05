@@ -13,7 +13,8 @@ struct calderadb_engine {
 };
 
 static calderadb_engine_t* open_engine(size_t hot_capacity, const char* data_dir,
-                                      sync_policy_t sync_policy, bool promote, bool create) {
+                                      sync_policy_t sync_policy, bool promote, bool create,
+                                      const cold_tier_limits_t* limits) {
     calderadb_engine_t* engine = calloc(1, sizeof(calderadb_engine_t));
     if (!engine) return NULL;
     
@@ -24,7 +25,7 @@ static calderadb_engine_t* open_engine(size_t hot_capacity, const char* data_dir
     }
     
     engine->cold = create ? cold_tier_create(data_dir, sync_policy) :
-                            cold_tier_open(data_dir, sync_policy, promote);
+                            cold_tier_open_with_limits(data_dir, sync_policy, promote, limits);
     if (!engine->cold) {
         int error = errno;
         hot_tier_destroy(engine->hot);
@@ -39,12 +40,18 @@ static calderadb_engine_t* open_engine(size_t hot_capacity, const char* data_dir
 
 calderadb_engine_t* engine_open(size_t hot_capacity, const char* data_dir,
                                sync_policy_t sync_policy, bool promote) {
-    return open_engine(hot_capacity, data_dir, sync_policy, promote, false);
+    return engine_open_with_limits(hot_capacity, data_dir, sync_policy, promote, NULL);
+}
+
+calderadb_engine_t* engine_open_with_limits(size_t hot_capacity, const char* data_dir,
+                                           sync_policy_t sync_policy, bool promote,
+                                           const cold_tier_limits_t* limits) {
+    return open_engine(hot_capacity, data_dir, sync_policy, promote, false, limits);
 }
 
 calderadb_engine_t* engine_create_with_sync_policy(size_t capacity, const char* directory,
                                                     sync_policy_t policy) {
-    return open_engine(capacity, directory, policy, false, true);
+    return open_engine(capacity, directory, policy, false, true, NULL);
 }
 
 calderadb_engine_t* engine_create(size_t hot_capacity, const char* data_dir) {
@@ -91,7 +98,7 @@ document_t* engine_get(calderadb_engine_t* engine, const char* key) {
     if (doc) {
         __atomic_fetch_add(&engine->stats.cold_hits, 1, __ATOMIC_RELAXED);
         
-        size_t doc_size = doc->size_bytes + sizeof(doc_id_t) + sizeof(document_t);
+        size_t doc_size = hot_tier_document_bytes(doc);
         if (!doc->expires_at && doc_size <= hot_tier_capacity_bytes(engine->hot)) {
             while (hot_tier_used_bytes(engine->hot) > hot_tier_capacity_bytes(engine->hot) - doc_size) {
                 document_t* evicted = hot_tier_evict_one(engine->hot);
@@ -115,7 +122,7 @@ static bool store_locked(calderadb_engine_t* engine, document_t* doc) {
     if (ok) {
         hot_tier_remove(engine->hot, &doc->id);
         size_t capacity = hot_tier_capacity_bytes(engine->hot);
-        size_t doc_size = doc->size_bytes + sizeof(doc_id_t) + sizeof(document_t);
+        size_t doc_size = hot_tier_document_bytes(doc);
         if (doc_size <= capacity) {
             while (hot_tier_used_bytes(engine->hot) > capacity - doc_size) {
                 document_t* evicted = hot_tier_evict_one(engine->hot);
@@ -136,7 +143,9 @@ bool engine_set(calderadb_engine_t* engine, const char* key, const uint8_t* valu
     pthread_rwlock_wrlock(&engine->lock);
     bool ok = store_locked(engine, doc);
     pthread_rwlock_unlock(&engine->lock);
+    int error = errno;
     document_free(doc);
+    errno = error;
     return ok;
 }
 
@@ -149,6 +158,7 @@ engine_cas_result_t engine_cas(calderadb_engine_t* engine, const char* key,
     document_t* current = hot_tier_get(engine->hot, &id);
     if (!current) current = cold_tier_read(engine->cold, &id);
     engine_cas_result_t result = ENGINE_CAS_MISMATCH;
+    int error = errno;
     if (!current && errno != ENOENT) {
         result = ENGINE_CAS_ERROR;
     } else if (current && current->payload.len == expected_len &&
@@ -156,10 +166,12 @@ engine_cas_result_t engine_cas(calderadb_engine_t* engine, const char* key,
         document_t* replacement = document_create(key, value, value_len);
         result = replacement && store_locked(engine, replacement) ?
                  ENGINE_CAS_UPDATED : ENGINE_CAS_ERROR;
+        error = errno;
         document_free(replacement);
     }
     document_free(current);
     pthread_rwlock_unlock(&engine->lock);
+    errno = error;
     return result;
 }
 

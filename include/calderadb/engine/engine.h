@@ -29,6 +29,8 @@ typedef struct {
 calderadb_engine_t* engine_create(size_t hot_capacity, const char* data_dir);
 calderadb_engine_t* engine_create_with_sync_policy(size_t hot_capacity, const char* data_dir, sync_policy_t sync_policy);
 calderadb_engine_t* engine_open(size_t capacity, const char* directory, sync_policy_t policy, bool promote);
+calderadb_engine_t* engine_open_with_limits(size_t capacity, const char* directory, sync_policy_t policy,
+                                           bool promote, const cold_tier_limits_t* limits);
 void engine_destroy(calderadb_engine_t* engine);
 
 // Core operations

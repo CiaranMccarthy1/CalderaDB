@@ -1,4 +1,5 @@
 #include "calderadb/config.h"
+#include "calderadb/network/server.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +37,14 @@ bool config_parse_number(const char* text, int max, int* result) {
     return true;
 }
 
+bool config_parse_mib(const char* text, int max, size_t* result) {
+    int mb;
+    if (!config_parse_number(text, max, &mb) || (size_t)mb > SIZE_MAX / (1024 * 1024))
+        return false;
+    *result = (size_t)mb * 1024 * 1024;
+    return true;
+}
+
 bool config_load(const char* filename, calderadb_config_t* cfg) {
     FILE* fp = fopen(filename, "r");
     if (!fp) return false;
@@ -59,10 +68,20 @@ bool config_load(const char* filename, calderadb_config_t* cfg) {
         if (strcmp(key, "port") == 0) {
             if (!config_parse_number(value, 65535, &cfg->port)) goto invalid;
         } else if (strcmp(key, "hot_capacity_mb") == 0) {
+            if (!config_parse_mib(value, 1048576, &cfg->hot_capacity_bytes)) goto invalid;
+        } else if (strcmp(key, "disk_budget_mb") == 0) {
             int mb;
-            if (!config_parse_number(value, 1048576, &mb) ||
-                (size_t)mb > SIZE_MAX / (1024 * 1024)) goto invalid;
-            cfg->hot_capacity_bytes = (size_t)mb * 1024 * 1024;
+            if (!config_parse_number(value, INT32_MAX, &mb)) goto invalid;
+            cfg->storage_limits.disk_bytes = (uint64_t)mb * 1024 * 1024;
+        } else if (strcmp(key, "index_budget_mb") == 0) {
+            if (!config_parse_mib(value, INT32_MAX, &cfg->storage_limits.index_bytes))
+                goto invalid;
+        } else if (strcmp(key, "max_record_mb") == 0) {
+            if (!config_parse_mib(value, 4095, &cfg->storage_limits.max_value_bytes))
+                goto invalid;
+        } else if (strcmp(key, "max_connections") == 0) {
+            if (!config_parse_number(value, CALDERADB_MAX_CONNECTIONS, &cfg->max_connections))
+                goto invalid;
         } else if (strcmp(key, "eviction_x") == 0) {
             cfg->eviction_x = atoi(value);
         } else if (strcmp(key, "eviction_y") == 0) {
@@ -89,6 +108,10 @@ invalid:
 void config_init_default(calderadb_config_t* cfg) {
     cfg->port = 9090;
     cfg->hot_capacity_bytes = 1024 * 1024 * 1024;
+    cfg->storage_limits = (cold_tier_limits_t){
+        CALDERADB_DEFAULT_DISK_BUDGET, CALDERADB_DEFAULT_INDEX_BUDGET, CALDERADB_BINARY_LIMIT,
+    };
+    cfg->max_connections = CALDERADB_MAX_CONNECTIONS;
     cfg->eviction_x = 5;
     cfg->eviction_y = 60000;
     strcpy(cfg->data_dir, "./calderadb-data");

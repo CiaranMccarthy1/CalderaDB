@@ -9,7 +9,7 @@ void test_eviction_lru_order() {
     printf("test_eviction_lru_order... ");
     
     // capacity for slightly more than 3 small docs
-    hot_tier_t* tier = hot_tier_create(500);
+    hot_tier_t* tier = hot_tier_create(600);
     assert(tier != NULL);
     
     document_t* doc0 = document_create("doc_0", (const uint8_t*)"000", 3);
@@ -50,18 +50,18 @@ void test_eviction_lru_order() {
 void test_eviction_capacity_limit() {
     printf("test_eviction_capacity_limit... ");
     
-    // Tiny capacity
-    hot_tier_t* tier = hot_tier_create(150);
-    assert(tier != NULL);
-    
     document_t* doc1 = document_create("doc_cap1", (const uint8_t*)"data", 4);
+    assert(doc1);
+    size_t budget = hot_tier_document_bytes(doc1);
+    hot_tier_t* tier = hot_tier_create(budget);
+    assert(tier != NULL);
     assert(hot_tier_insert(tier, doc1));
+    assert(hot_tier_used_bytes(tier) == budget);
     document_free(doc1);
     
     document_t* doc2 = document_create("doc_cap2", (const uint8_t*)"data_very_large_to_force_eviction", 33);
     
-    // Insertion might succeed or fail if doc2 is larger than tier capacity
-    hot_tier_insert(tier, doc2);
+    assert(doc2 && !hot_tier_insert(tier, doc2));
     document_free(doc2);
     
     assert(hot_tier_doc_count(tier) <= 1);

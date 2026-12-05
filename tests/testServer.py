@@ -1,5 +1,7 @@
 import os
+from contextlib import ExitStack
 import resource
+import select
 import shutil
 import signal
 import socket
@@ -272,3 +274,47 @@ with tempfile.TemporaryDirectory() as tmp:
         assert server.wait(timeout=5) == 0
 
 print("TCP initialization, migration, and recovery integrity checks passed")
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    data = Path(tmp) / "data"
+    config = Path(tmp) / "limits.conf"
+    config.write_text("disk_budget_mb=4\nindex_budget_mb=1\nmax_connections=32\n")
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    assert maintenance(data, "--init") == 0
+    server = start(data, port, extra=("--config", str(config)))
+    header = b"BSET big 1048576\n"
+    payload = b"x" * 1048576
+    try:
+        with ExitStack() as stack:
+            clients = [stack.enter_context(connect(server, port)) for _ in range(16)]
+            for client in clients:
+                client.sendall(header)
+            ready, _, _ = select.select(clients, [], [], 5)
+            assert ready
+            with ready[0].makefile("rb") as replies:
+                assert replies.readline() == b"-ERR upload capacity reached\r\n"
+
+            for client in clients:
+                try:
+                    client.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                with client.makefile("rb") as replies:
+                    assert replies.read() in (b"", b"-ERR upload capacity reached\r\n")
+
+        with connect(server, port) as client, client.makefile("rb") as replies:
+            for _ in range(3):
+                client.sendall(header + payload)
+                assert replies.readline() == b"+OK\r\n"
+            client.sendall(b"BSET other 1048576\n" + payload + b"READY\nSTATS\n")
+            assert replies.readline() == b"-ERR disk capacity reached\r\n"
+            assert replies.readline() == b"+READY\r\n"
+            assert b"index_bytes:" in replies.readline()
+    finally:
+        server.terminate()
+        assert server.wait(timeout=5) == 0
+
+print("TCP disk and upload capacity checks passed")

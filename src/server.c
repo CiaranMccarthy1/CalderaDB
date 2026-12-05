@@ -32,6 +32,7 @@ struct tcp_server {
     const volatile sig_atomic_t* stop_requested;
     int* client_fds;
     size_t client_count;
+    atomic_size_t upload_bytes;
     pthread_mutex_t client_mutex;
 };
 
@@ -54,6 +55,7 @@ tcp_server_t* tcp_server_create(int port, int max_connections, request_handler_f
     server->handler = handler;
     server->ctx = ctx;
     server->running = false;
+    atomic_init(&server->upload_bytes, 0);
     
 
     
@@ -221,6 +223,19 @@ static bool binary_set_size(const uint8_t* header, size_t len, size_t* size) {
     return true;
 }
 
+static uint8_t* allocate_frame(tcp_server_t* server, size_t size) {
+    size_t before = atomic_fetch_add_explicit(&server->upload_bytes, size, memory_order_relaxed);
+    uint8_t* frame = before <= CALDERADB_UPLOAD_BUDGET - size ? malloc(size) : NULL;
+    if (!frame) atomic_fetch_sub_explicit(&server->upload_bytes, size, memory_order_relaxed);
+    return frame;
+}
+
+static void release_frame(tcp_server_t* server, uint8_t* frame, size_t size) {
+    if (!frame) return;
+    free(frame);
+    atomic_fetch_sub_explicit(&server->upload_bytes, size, memory_order_relaxed);
+}
+
 static void* client_thread(void* arg) {
     struct client_args args = *(struct client_args*)arg;
     free(arg);
@@ -246,7 +261,7 @@ static void* client_thread(void* arg) {
                 if (frame_used == frame_size) {
                     size_t len = 0;
                     const uint8_t* response = server->handler(server->ctx, frame, frame_size, &len);
-                    free(frame);
+                    release_frame(server, frame, frame_size);
                     frame = NULL;
                     if (response && !send_response(fd, response, len)) goto done;
                 }
@@ -275,15 +290,19 @@ static void* client_thread(void* arg) {
                         goto done;
                     }
                     frame_size = command_len + 1 + size;
-                    frame = malloc(frame_size);
-                    if (!frame) goto done;
+                    frame = allocate_frame(server, frame_size);
+                    if (!frame) {
+                        static const uint8_t busy[] = "-ERR upload capacity reached\r\n";
+                        send_response(fd, busy, sizeof(busy) - 1);
+                        goto done;
+                    }
                     memcpy(frame, buffer, command_len);
                     frame[command_len] = '\n';
                     frame_used = command_len + 1;
                     used = 0;
                     if (size) continue;
                     response = server->handler(server->ctx, frame, frame_size, &len);
-                    free(frame);
+                    release_frame(server, frame, frame_size);
                     frame = NULL;
                     if (response && !send_response(fd, response, len)) goto done;
                     continue;
@@ -313,7 +332,7 @@ static void* client_thread(void* arg) {
         }
     }
 done:
-    free(frame);
+    release_frame(server, frame, frame_size);
     pthread_mutex_lock(&server->client_mutex);
     close(fd);
     server->client_fds[args.slot] = -1;

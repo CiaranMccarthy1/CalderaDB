@@ -44,7 +44,10 @@ int main() {
     clock_gettime(CLOCK_MONOTONIC, &start);
     
     for (int i = 0; i < NUM_DOCS; i++) {
-        engine_set(engine, keys[i], (const uint8_t*)val, val_len);
+        if (!engine_set(engine, keys[i], (const uint8_t*)val, val_len)) {
+            perror("Benchmark write");
+            return 1;
+        }
     }
     
     clock_gettime(CLOCK_MONOTONIC, &end);
@@ -116,8 +119,9 @@ int main() {
     printf("\nWorking Set Analysis\n");
     printf("-------------------\n");
     
-    size_t avg_doc_size = val_len + 64;  // payload + overhead
-    size_t docs_that_fit_hot = hot_capacity / avg_doc_size;
+    size_t hot_docs = hot_tier_doc_count(hot);
+    size_t avg_doc_size = hot_docs ? hot_tier_used_bytes(hot) / hot_docs : 0;
+    size_t docs_that_fit_hot = avg_doc_size ? hot_capacity / avg_doc_size : 0;
     
     printf("Average doc size: ~%zu bytes\n", avg_doc_size);
     printf("Docs that fit in hot tier: ~%zu\n", docs_that_fit_hot);

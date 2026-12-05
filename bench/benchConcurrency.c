@@ -53,7 +53,10 @@ static void* worker(void* arg) {
         uint64_t op_t0 = now_ns();
         if (w->is_writer) {
             snprintf(new_key, sizeof(new_key), "w%d_%d", w->thread_id, i);
-            engine_set(w->engine, new_key, (const uint8_t*)"v", 1);
+            if (!engine_set(w->engine, new_key, (const uint8_t*)"v", 1)) {
+                perror("Benchmark write");
+                exit(EXIT_FAILURE);
+            }
         } else {
             int idx = (w->thread_id + i * 997) % w->num_keys;
             document_t* doc = engine_get(w->engine, w->keys[idx]);
@@ -135,8 +138,10 @@ static void run_scenario(calderadb_engine_t* engine, char** keys,
 int main(void) {
     printf("========== CalderaDB Concurrency Benchmark ==========\n");
     system("rm -rf " BENCH_DATA_DIR);
-    calderadb_engine_t* engine = engine_create(HOT_CAPACITY, BENCH_DATA_DIR);
-    if (!engine) { fprintf(stderr, "Failed to create engine\n"); return 1; }
+    cold_tier_limits_t limits = {CALDERADB_DEFAULT_DISK_BUDGET, 256 * 1024 * 1024, 0};
+    calderadb_engine_t* engine = cold_tier_initialize(BENCH_DATA_DIR) ?
+        engine_open_with_limits(HOT_CAPACITY, BENCH_DATA_DIR, SYNC_EVERYSEC, false, &limits) : NULL;
+    if (!engine) { perror("Benchmark open"); return 1; }
 
     /* Pre-populate */
     char** keys = malloc(NUM_DOCS * sizeof(char*));
@@ -145,7 +150,10 @@ int main(void) {
     for (int i = 0; i < NUM_DOCS; i++) {
         keys[i] = malloc(32);
         snprintf(keys[i], 32, "key_%d", i);
-        engine_set(engine, keys[i], (const uint8_t*)"val", 3);
+        if (!engine_set(engine, keys[i], (const uint8_t*)"val", 3)) {
+            perror("Benchmark write");
+            return 1;
+        }
     }
     printf("Done in %.2f ms\n", (now_ns() - pop_t0) / 1e6);
 

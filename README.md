@@ -160,7 +160,11 @@ CalderaDB starts with built-in defaults. Command-line options and settings loade
 | :--- | :--- | :--- |
 | `--port <port>` | `9090` | TCP port for incoming client connections |
 | `--data-dir <path>` | `./calderadb-data` | Filesystem directory for cold tier storage files |
-| `--hot-capacity <MiB>` | `1024` | Hot-tier document budget in MiB. Process memory also includes the indexes and other overhead. |
+| `--hot-capacity <MiB>` | `1024` | Hot cache budget for documents, copied keys, and hash entries |
+| `--disk-budget <MiB>` | `65536` | Budget for the active log and its compaction copy |
+| `--index-budget <MiB>` | `128` | Cold-index memory budget |
+| `--max-record-size <MiB>` | `1` | Maximum value size accepted from the disk log |
+| `--max-connections <count>` | `128` | Limit on active TCP workers, from 1 to 128 |
 | `--sync-policy <policy>` | `everysec` | Durability policy for cold tier (`always`, `everysec`, `no`) |
 | `--config <path>` | — | Path to configuration file |
 | `--compact` | — | Compact an existing log offline and exit |
@@ -173,7 +177,8 @@ CalderaDB starts with built-in defaults. Command-line options and settings loade
 ### Configuration Files
 
 Configuration files accept `key=value` lines for `port`, `data_dir`,
-`hot_capacity_mb` (in MiB), and `sync_policy`.
+`hot_capacity_mb`, `disk_budget_mb`, `index_budget_mb`, `max_record_mb`,
+`max_connections`, and `sync_policy`. The memory and disk settings use MiB.
 
 ### Cold Tier Durability Policies (`--sync-policy`)
 
@@ -212,8 +217,9 @@ connection workers, and trigger a final log sync attempt.
 Use an explicitly provisioned directory on persistent local storage with
 `--data-dir`. Run `--init` once after mounting the volume. Normal startup and
 offline compaction require an existing v2 log. For a restore, place the backup
-log in the destination directory before starting the server. The server listens on IPv4 loopback and admits up to 128
-connections. For remote clients, keep the listener on loopback and use an
+log in the destination directory before starting the server. The server listens
+on IPv4 loopback and admits up to the configured connection limit. For remote
+clients, keep the listener on loopback and use an
 authenticated, encrypted proxy or tunnel.
 
 The service user must own the data, backup, and replica directories, and only
@@ -230,6 +236,42 @@ writable status, physical log bytes, and indexed payload bytes. Indexed bytes
 can include expired records until compaction. The `last_sync` timestamp starts
 at open time and is updated during syncing or compaction. Storage I/O failures
 such as append and background sync errors are logged to standard error.
+
+### Capacity limits and recovery
+
+Before each mutation, CalderaDB checks that the active log, pending append,
+and projected compacted log fit the disk budget. It also checks available
+filesystem space for the append and compaction copy, plus 4 MiB of headroom.
+When old or expired records can make room, it compacts and retries once before
+returning `-ERR disk capacity reached`. This is an admission check. Use a
+dedicated volume or external quota to isolate the store from other writers.
+Snapshots on the same filesystem also leave space for the primary's compaction
+copy. Automatic compaction temporarily holds the storage lock.
+
+Capacity rejections leave reads and storage health available. If writes keep
+failing, check `log_bytes`, available space, and the configured budget. Free
+space or use a larger volume and run offline `--compact`. If there is no room
+for the copy, stop the server, copy the log to a larger service-owned directory,
+and compact and verify it there before switching paths. When an actual I/O
+failure marks the tier unhealthy, restart after resolving it.
+
+The cold-index limit accounts for entries, copied keys, and bucket allocations,
+including bucket growth during recovery. At its limit, new keys return
+`-ERR index capacity reached`. Updates and deletes of existing keys can still
+proceed if disk space allows. Expired keys can be reclaimed by compaction.
+`STATS` reports estimated cold-index usage as `index_bytes`. If replay exceeds
+the configured index budget, startup fails without discarding the log. Raise
+the budget for an offline compaction and retry startup with the desired limit.
+The daemon defaults to a 1 MiB stored value limit. Raise `--max-record-size` if
+an existing store created through the C API contains larger values. The binary
+wire limit remains 1 MiB.
+
+The TCP server holds at most 16 MiB of binary upload frames across all
+connections. A client gets `-ERR upload capacity reached` and is disconnected
+when its frame would exceed that budget. Tune the worker limit to budget for
+connection stacks, response buffers, and in-progress requests. The storage and
+worker limits bound the tracked allocations. Total process memory also includes
+allocator overhead, hot bucket arrays, and the operating system's thread stacks.
 
 ### Authentication and access
 

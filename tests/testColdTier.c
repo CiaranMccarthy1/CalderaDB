@@ -2,6 +2,8 @@
 #include <assert.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <errno.h>
+#include <time.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <time.h>
@@ -315,6 +317,86 @@ void test_replica_primary_binding(void) {
     printf("PASSED\n");
 }
 
+static void test_disk_budget_compacts_before_rejection(void) {
+    cleanup_test_dir();
+    assert(cold_tier_initialize(TEST_DIR));
+    cold_tier_limits_t limits = {256, CALDERADB_DEFAULT_INDEX_BUDGET, 0};
+    cold_tier_t* tier = cold_tier_open_with_limits(TEST_DIR, SYNC_ALWAYS, false, &limits);
+    uint8_t bytes[50] = {0};
+    document_t* first = document_create("one", bytes, sizeof(bytes));
+    document_t* second = document_create("two", bytes, sizeof(bytes));
+    assert(tier && first && second);
+    assert(cold_tier_append(tier, first) && cold_tier_append(tier, first));
+    uint64_t before = cold_tier_log_bytes(tier);
+    first->payload.data[0] = 'a';
+    assert(cold_tier_append(tier, first));
+    assert(cold_tier_log_bytes(tier) == before);
+    assert(!cold_tier_append(tier, second) && errno == ENOSPC);
+    assert(cold_tier_healthy(tier) && cold_tier_doc_count(tier) == 1);
+    document_t* found = cold_tier_read(tier, &first->id);
+    assert(found && found->payload.data[0] == 'a');
+    document_free(found);
+    assert(cold_tier_mark_deleted(tier, &first->id));
+    assert(cold_tier_append(tier, second));
+    cold_tier_destroy(tier);
+    document_free(second);
+    document_free(first);
+    printf("test_disk_budget_compacts_before_rejection... PASSED\n");
+}
+
+static void test_index_budget_applies_to_admission_and_recovery(void) {
+    cleanup_test_dir();
+    cold_tier_t* tier = cold_tier_create(TEST_DIR, SYNC_ALWAYS);
+    assert(tier);
+    cold_tier_limits_t limits = {
+        CALDERADB_DEFAULT_DISK_BUDGET, cold_tier_index_bytes(tier) + 512, 1,
+    };
+    cold_tier_destroy(tier);
+
+    char key[257];
+    memset(key, 'a', sizeof(key) - 1);
+    key[sizeof(key) - 1] = '\0';
+    document_t* first = document_create(key, (const uint8_t*)"a", 1);
+    key[0] = 'b';
+    document_t* second = document_create(key, (const uint8_t*)"b", 1);
+    assert(first && second);
+
+    tier = cold_tier_open_with_limits(TEST_DIR, SYNC_ALWAYS, false, &limits);
+    assert(tier && cold_tier_append(tier, first));
+    assert(!cold_tier_append(tier, second) && errno == ENOBUFS);
+    assert(cold_tier_append(tier, first));
+    assert(cold_tier_expire(tier, &first->id, time(NULL)));
+    assert(cold_tier_append(tier, second));
+    assert(cold_tier_doc_count(tier) == 1);
+    cold_tier_destroy(tier);
+
+    tier = cold_tier_open_with_limits(TEST_DIR, SYNC_ALWAYS, false, &limits);
+    assert(tier && cold_tier_doc_count(tier) == 1);
+    cold_tier_destroy(tier);
+    tier = cold_tier_open(TEST_DIR, SYNC_ALWAYS, false);
+    assert(tier && cold_tier_append(tier, first));
+    struct stat original, unchanged;
+    assert(stat(TEST_DIR "/data.flux", &original) == 0);
+    cold_tier_destroy(tier);
+    assert(!cold_tier_open_with_limits(TEST_DIR, SYNC_ALWAYS, false, &limits) && errno == ENOBUFS);
+    assert(stat(TEST_DIR "/data.flux", &unchanged) == 0 && unchanged.st_size == original.st_size);
+
+    tier = cold_tier_open(TEST_DIR, SYNC_ALWAYS, false);
+    document_t* larger = document_create(key, (const uint8_t*)"bb", 2);
+    assert(tier && larger && cold_tier_append(tier, larger));
+    cold_tier_destroy(tier);
+    limits.index_bytes = CALDERADB_DEFAULT_INDEX_BUDGET;
+    assert(!cold_tier_open_with_limits(TEST_DIR, SYNC_ALWAYS, false, &limits) && errno == EFBIG);
+    limits.max_value_bytes++;
+    tier = cold_tier_open_with_limits(TEST_DIR, SYNC_ALWAYS, false, &limits);
+    assert(tier);
+    cold_tier_destroy(tier);
+    document_free(larger);
+    document_free(second);
+    document_free(first);
+    printf("test_index_budget_applies_to_admission_and_recovery... PASSED\n");
+}
+
 int main() {
     test_cold_tier_append_and_read();
     test_cold_tier_checksum_verification();
@@ -324,6 +406,8 @@ int main() {
     test_cold_tier_sync_everysec();
     test_cold_tier_sync_no_and_partial_recovery();
     test_replica_primary_binding();
+    test_disk_budget_compacts_before_rejection();
+    test_index_budget_applies_to_admission_and_recovery();
     printf("All cold tier tests passed!\n");
     return 0;
 }

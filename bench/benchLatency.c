@@ -65,7 +65,10 @@ int main() {
     
     clock_gettime(CLOCK_MONOTONIC, &start);
     for (int i = 0; i < NUM_DOCS; i++) {
-        engine_set(engine, keys[i], (const uint8_t*)val, val_len);
+        if (!engine_set(engine, keys[i], (const uint8_t*)val, val_len)) {
+            perror("Benchmark write");
+            return 1;
+        }
     }
     clock_gettime(CLOCK_MONOTONIC, &end);
     

@@ -30,6 +30,7 @@ document_t* hot_tier_evict_one(hot_tier_t* tier);
 size_t hot_tier_used_bytes(const hot_tier_t* tier);
 size_t hot_tier_doc_count(const hot_tier_t* tier);
 size_t hot_tier_capacity_bytes(const hot_tier_t* tier);
+size_t hot_tier_document_bytes(const document_t* doc);
 
 /* Iteration */
 typedef struct hot_tier_iter {

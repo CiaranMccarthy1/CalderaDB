@@ -16,11 +16,22 @@ typedef enum {
 /* Opaque type */
 typedef struct cold_tier cold_tier_t;
 
+#define CALDERADB_DEFAULT_DISK_BUDGET (UINT64_C(65536) * 1024 * 1024)
+#define CALDERADB_DEFAULT_INDEX_BUDGET (128 * 1024 * 1024)
+typedef struct {
+    uint64_t disk_bytes;
+    size_t index_bytes;
+    size_t max_value_bytes; /* Zero uses the on-disk format limit. */
+} cold_tier_limits_t;
+
 /* Create/destroy */
 cold_tier_t* cold_tier_create(const char* data_dir, sync_policy_t sync_policy);
 cold_tier_t* cold_tier_open(const char* directory, sync_policy_t policy, bool promote);
+cold_tier_t* cold_tier_open_with_limits(const char* directory, sync_policy_t policy, bool promote,
+                                       const cold_tier_limits_t* limits);
 bool cold_tier_initialize(const char* directory);
 bool cold_tier_migrate(const char* directory);
+bool cold_tier_migrate_with_limits(const char* directory, const cold_tier_limits_t* limits);
 void cold_tier_destroy(cold_tier_t* tier);
 
 /* Core operations */
@@ -37,6 +48,7 @@ bool cold_tier_compact(cold_tier_t* tier);
 /* Statistics and monitoring */
 size_t cold_tier_total_bytes(const cold_tier_t* tier);
 size_t cold_tier_doc_count(const cold_tier_t* tier);
+size_t cold_tier_index_bytes(cold_tier_t* tier);
 sync_policy_t cold_tier_sync_policy(const cold_tier_t* tier);
 uint64_t cold_tier_unsynced_bytes(const cold_tier_t* tier);
 uint64_t cold_tier_last_sync_time(const cold_tier_t* tier);

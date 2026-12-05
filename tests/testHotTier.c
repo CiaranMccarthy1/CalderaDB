@@ -31,7 +31,7 @@ void test_hot_tier_eviction() {
     printf("test_hot_tier_eviction... ");
     
     /* Create tier with capacity for ~3 documents */
-    hot_tier_t* tier = hot_tier_create(500);
+    hot_tier_t* tier = hot_tier_create(600);
     assert(tier != NULL);
     
     for (int i = 0; i < 3; i++) {

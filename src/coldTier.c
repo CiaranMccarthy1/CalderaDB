@@ -4,6 +4,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <time.h>
@@ -35,6 +36,10 @@ struct cold_tier {
     _Atomic size_t total_bytes;
     _Atomic size_t doc_count;
     _Atomic uint64_t current_offset;
+    cold_tier_limits_t limits;
+    size_t index_entry_bytes;
+    uint64_t live_log_bytes;
+    uint64_t earliest_expiration;
     sync_policy_t sync_policy;
     _Atomic uint64_t bytes_since_sync;
     _Atomic uint64_t last_sync_time;
@@ -49,6 +54,9 @@ static const uint8_t log_magic[] = "CALDERA2";
 #define LOG_HEADER_SIZE (sizeof(log_magic) - 1)
 #define EXPIRATION_RECORD (UINT32_MAX - 1)
 enum { RECORD_HEADER_SIZE = 16, RECORD_OVERHEAD = 24 };
+enum { INITIAL_BUCKETS = 1024, DISK_HEADROOM = 4 * 1024 * 1024 };
+
+static bool rewrite_log_locked(cold_tier_t* tier, const char* backup_dir, bool replace_backup);
 
 // ponytail: real xxHash64 in ~30 lines
 #define XXH_PRIME64_1 0x9E3779B185EBCA87ULL
@@ -220,7 +228,8 @@ static bool initialize_log(cold_tier_t* tier, const char* directory) {
 
 typedef enum { OPEN_EXISTING, CREATE_IF_MISSING, INITIALIZE, PROMOTE, MIGRATE } open_mode_t;
 
-static cold_tier_t* open_store(const char* data_dir, sync_policy_t sync_policy, open_mode_t mode) {
+static cold_tier_t* open_store(const char* data_dir, sync_policy_t sync_policy, open_mode_t mode,
+                               const cold_tier_limits_t* limits) {
     if (!data_dir || !*data_dir || strlen(data_dir) + sizeof("/index.flux") > 256) {
         errno = EINVAL;
         return NULL;
@@ -229,6 +238,16 @@ static cold_tier_t* open_store(const char* data_dir, sync_policy_t sync_policy, 
     cold_tier_t* tier = calloc(1, sizeof(cold_tier_t));
     if (!tier) return NULL;
     tier->index_fd = -1;
+    tier->live_log_bytes = LOG_HEADER_SIZE;
+    tier->limits = limits ? *limits : (cold_tier_limits_t){
+        CALDERADB_DEFAULT_DISK_BUDGET, CALDERADB_DEFAULT_INDEX_BUDGET, 0,
+    };
+    if (tier->limits.disk_bytes < LOG_HEADER_SIZE * 2 ||
+        tier->limits.index_bytes < INITIAL_BUCKETS * sizeof(ht_entry_t*)) {
+        free(tier);
+        errno = EINVAL;
+        return NULL;
+    }
     
     tier->sync_policy = sync_policy;
     atomic_init(&tier->bytes_since_sync, 0);
@@ -285,7 +304,7 @@ static cold_tier_t* open_store(const char* data_dir, sync_policy_t sync_policy, 
     tier->fd = fd;
     if (setvbuf(tier->data_fp, NULL, _IONBF, 0) != 0) goto failed;
 
-    tier->index = hashtable_create(1024);
+    tier->index = hashtable_create(INITIAL_BUCKETS);
     if (!tier->index) goto failed;
 
     uint8_t magic[LOG_HEADER_SIZE];
@@ -328,22 +347,31 @@ failed: {
 }
 
 cold_tier_t* cold_tier_open(const char* directory, sync_policy_t policy, bool promote) {
-    return open_store(directory, policy, promote ? PROMOTE : OPEN_EXISTING);
+    return cold_tier_open_with_limits(directory, policy, promote, NULL);
+}
+
+cold_tier_t* cold_tier_open_with_limits(const char* directory, sync_policy_t policy, bool promote,
+                                       const cold_tier_limits_t* limits) {
+    return open_store(directory, policy, promote ? PROMOTE : OPEN_EXISTING, limits);
 }
 
 cold_tier_t* cold_tier_create(const char* directory, sync_policy_t policy) {
-    return open_store(directory, policy, CREATE_IF_MISSING);
+    return open_store(directory, policy, CREATE_IF_MISSING, NULL);
 }
 
 bool cold_tier_initialize(const char* directory) {
-    cold_tier_t* tier = open_store(directory, SYNC_ALWAYS, INITIALIZE);
+    cold_tier_t* tier = open_store(directory, SYNC_ALWAYS, INITIALIZE, NULL);
     if (!tier) return false;
     cold_tier_destroy(tier);
     return true;
 }
 
 bool cold_tier_migrate(const char* directory) {
-    cold_tier_t* tier = open_store(directory, SYNC_ALWAYS, MIGRATE);
+    return cold_tier_migrate_with_limits(directory, NULL);
+}
+
+bool cold_tier_migrate_with_limits(const char* directory, const cold_tier_limits_t* limits) {
+    cold_tier_t* tier = open_store(directory, SYNC_ALWAYS, MIGRATE, limits);
     if (!tier) return false;
     bool ok = !tier->legacy || cold_tier_compact(tier);
     int error = errno;
@@ -445,6 +473,11 @@ static bool read_record(cold_tier_t* tier, uint64_t remaining, log_record_t* rec
     size_t bytes = payload_size(length);
     uint64_t size = (uint64_t)RECORD_OVERHEAD + key_length + bytes;
     if (remaining < overhead + (uint64_t)key_length + bytes) goto short_record;
+    if (tier->limits.max_value_bytes && length < EXPIRATION_RECORD &&
+        bytes > tier->limits.max_value_bytes) {
+        errno = EFBIG;
+        return false;
+    }
     if (size > SIZE_MAX) goto corrupt;
     uint8_t* data = malloc(size);
     if (!data) return false;
@@ -501,6 +534,122 @@ static bool read_value(cold_tier_t* tier, const doc_id_t* key, const index_entry
     return false;
 }
 
+static size_t index_entry_cost(const doc_id_t* key) {
+    /* Include storage for the copied key and an allowance for three heap allocations. */
+    return sizeof(index_entry_t) + sizeof(ht_entry_t) + key->len + 48;
+}
+
+static bool index_has_space(const cold_tier_t* tier, const doc_id_t* key) {
+    size_t buckets = hashtable_capacity(tier->index);
+    size_t pointer_cost = sizeof(ht_entry_t*);
+    if (tier->doc_count >= buckets / 4 * 3) pointer_cost *= 3; /* Old and new arrays coexist. */
+    size_t remaining = tier->limits.index_bytes - tier->index_entry_bytes;
+    return buckets <= remaining / pointer_cost &&
+           index_entry_cost(key) <= remaining - buckets * pointer_cost;
+}
+
+static index_entry_t* index_add(cold_tier_t* tier, const doc_id_t* key) {
+    if (!index_has_space(tier, key)) {
+        errno = ENOBUFS;
+        return NULL;
+    }
+    index_entry_t* entry = calloc(1, sizeof(*entry));
+    if (!entry || !hashtable_insert(tier->index, key, (document_t*)entry)) {
+        free(entry);
+        errno = ENOMEM;
+        return NULL;
+    }
+    tier->index_entry_bytes += index_entry_cost(key);
+    tier->doc_count++;
+    entry->offset = UINT64_MAX;
+    return entry;
+}
+
+static uint64_t indexed_record_bytes(const doc_id_t* key, const index_entry_t* entry) {
+    if (!entry || entry->offset == UINT64_MAX) return 0;
+    uint64_t key_overhead = RECORD_OVERHEAD + key->len;
+    return key_overhead + entry->payload_len + (entry->expires_at ? key_overhead + 8 : 0);
+}
+
+static void index_remove(cold_tier_t* tier, const doc_id_t* key, index_entry_t* entry) {
+    tier->doc_count--;
+    tier->index_entry_bytes -= index_entry_cost(key);
+    tier->total_bytes -= entry->payload_len;
+    tier->live_log_bytes -= indexed_record_bytes(key, entry);
+    hashtable_remove(tier->index, key);
+    free(entry);
+}
+
+static void index_set_value(cold_tier_t* tier, const doc_id_t* key, index_entry_t* entry,
+                            index_entry_t replacement) {
+    tier->live_log_bytes -= indexed_record_bytes(key, entry);
+    tier->total_bytes -= entry->payload_len;
+    *entry = replacement;
+    tier->live_log_bytes += indexed_record_bytes(key, entry);
+    tier->total_bytes += entry->payload_len;
+}
+
+static void index_set_expiration(cold_tier_t* tier, const doc_id_t* key,
+                                 index_entry_t* entry, uint64_t deadline) {
+    if (!entry->expires_at) tier->live_log_bytes += RECORD_OVERHEAD + key->len + 8;
+    entry->expires_at = deadline;
+    if (!tier->earliest_expiration || deadline < tier->earliest_expiration)
+        tier->earliest_expiration = deadline;
+}
+
+static bool filesystem_has_space(int fd, uint64_t needed) {
+    struct statvfs space;
+    if (fstatvfs(fd, &space) != 0) return false;
+    uint64_t block = space.f_frsize ? space.f_frsize : space.f_bsize;
+    if (block && space.f_bavail >= needed / block + (needed % block != 0)) return true;
+    errno = ENOSPC;
+    return false;
+}
+
+static bool disk_has_space(cold_tier_t* tier, uint64_t append, uint64_t compacted) {
+    uint64_t budget = tier->limits.disk_bytes;
+    uint64_t current = tier->current_offset;
+    if (current <= budget && append <= budget - current && compacted <= budget - current - append &&
+        compacted <= UINT64_MAX - append - DISK_HEADROOM)
+        return filesystem_has_space(tier->fd, append + compacted + DISK_HEADROOM);
+    errno = ENOSPC;
+    return false;
+}
+
+/* The caller holds write_lock. Compaction may remove the current index entry. */
+static bool prepare_append(cold_tier_t* tier, const doc_id_t* id, uint32_t length,
+                            index_entry_t** entry) {
+    uint64_t append = RECORD_OVERHEAD + id->len + (uint64_t)payload_size(length);
+    for (int attempt = 0; ; attempt++) {
+        uint64_t now = time(NULL);
+        *entry = (index_entry_t*)hashtable_lookup(tier->index, id);
+        uint64_t compacted = tier->live_log_bytes;
+        if (length >= EXPIRATION_RECORD) {
+            if (!*entry || ((*entry)->expires_at && (*entry)->expires_at <= now)) {
+                errno = ENOENT;
+                return false;
+            }
+            if (length == UINT32_MAX) compacted -= indexed_record_bytes(id, *entry);
+            else if (!(*entry)->expires_at) compacted += append;
+        } else {
+            compacted = compacted - indexed_record_bytes(id, *entry) + append;
+        }
+        if (!tier->healthy) {
+            errno = EIO;
+            return false;
+        }
+        bool index_full = !*entry && !index_has_space(tier, id);
+        if (index_full) errno = ENOBUFS;
+        else if (disk_has_space(tier, append, compacted)) return true;
+        else if (errno != ENOSPC) return false;
+
+        bool expired = tier->earliest_expiration && tier->earliest_expiration <= now;
+        bool reclaimable = !index_full && tier->current_offset > tier->live_log_bytes;
+        if (attempt || (!expired && !reclaimable) || !rewrite_log_locked(tier, NULL, false))
+            return false;
+    }
+}
+
 /* The caller holds write_lock. */
 static bool append_record(cold_tier_t* tier, const doc_id_t* id,
                           const uint8_t* payload, uint32_t len) {
@@ -514,6 +663,7 @@ static bool append_record(cold_tier_t* tier, const doc_id_t* id,
         clearerr(fp);
         if (ftruncate(tier->fd, tier->current_offset) != 0 || fdatasync(tier->fd) != 0)
             perror("CalderaDB append rollback");
+        errno = EIO;
         return false;
     }
 
@@ -528,15 +678,25 @@ static bool append_record(cold_tier_t* tier, const doc_id_t* id,
 
 bool cold_tier_append(cold_tier_t* tier, document_t* doc) {
     if (!tier || !doc || !doc->id.len || doc->id.len > 65536 ||
-        doc->payload.len >= EXPIRATION_RECORD) return false;
+        doc->payload.len >= EXPIRATION_RECORD) {
+        errno = EINVAL;
+        return false;
+    }
+    if (tier->limits.max_value_bytes && doc->payload.len > tier->limits.max_value_bytes) {
+        errno = EFBIG;
+        return false;
+    }
 
     pthread_mutex_lock(&tier->write_lock);
-    index_entry_t* entry = (index_entry_t*)hashtable_lookup(tier->index, &doc->id);
+    index_entry_t* entry;
+    if (!prepare_append(tier, &doc->id, doc->payload.len, &entry)) {
+        pthread_mutex_unlock(&tier->write_lock);
+        return false;
+    }
     bool added = entry == NULL;
     if (added) {
-        entry = calloc(1, sizeof(*entry));
-        if (!entry || !hashtable_insert(tier->index, &doc->id, (document_t*)entry)) {
-            free(entry);
+        entry = index_add(tier, &doc->id);
+        if (!entry) {
             pthread_mutex_unlock(&tier->write_lock);
             return false;
         }
@@ -545,14 +705,12 @@ bool cold_tier_append(cold_tier_t* tier, document_t* doc) {
     uint64_t offset = tier->current_offset;
     bool ok = append_record(tier, &doc->id, doc->payload.data, doc->payload.len);
     if (ok) {
-        tier->doc_count += added;
-        tier->total_bytes -= entry->payload_len;
-        *entry = (index_entry_t){.offset = offset, .payload_len = doc->payload.len,
-                                 .version = doc->version, .modified_at = doc->modified_at};
-        tier->total_bytes += entry->payload_len;
+        index_set_value(tier, &doc->id, entry, (index_entry_t){
+            .offset = offset, .payload_len = doc->payload.len,
+            .version = doc->version, .modified_at = doc->modified_at,
+        });
     } else if (added) {
-        hashtable_remove(tier->index, &doc->id);
-        free(entry);
+        index_remove(tier, &doc->id, entry);
     }
     pthread_mutex_unlock(&tier->write_lock);
     return ok;
@@ -592,31 +750,33 @@ document_t* cold_tier_read(cold_tier_t* tier, const doc_id_t* id) {
 }
 
 bool cold_tier_mark_deleted(cold_tier_t* tier, const doc_id_t* id) {
-    if (!tier || !id) return false;
+    if (!tier || !id) {
+        errno = EINVAL;
+        return false;
+    }
 
     pthread_mutex_lock(&tier->write_lock);
-    index_entry_t* entry = (index_entry_t*)hashtable_lookup(tier->index, id);
-    bool found = entry && (!entry->expires_at || entry->expires_at > (uint64_t)time(NULL));
-    bool removed = found && append_record(tier, id, NULL, UINT32_MAX);
-    if (removed) {
-        tier->doc_count--;
-        tier->total_bytes -= entry->payload_len;
-        hashtable_remove(tier->index, id);
-        free(entry);
-    }
+    index_entry_t* entry;
+    bool removed = prepare_append(tier, id, UINT32_MAX, &entry) &&
+                   append_record(tier, id, NULL, UINT32_MAX);
+    if (removed) index_remove(tier, id, entry);
     pthread_mutex_unlock(&tier->write_lock);
-    errno = removed ? 0 : found ? EIO : ENOENT;
+    if (removed) errno = 0;
     return removed;
 }
 
 bool cold_tier_expire(cold_tier_t* tier, const doc_id_t* id, uint64_t deadline) {
+    if (!tier || !id || !deadline) {
+        errno = EINVAL;
+        return false;
+    }
     pthread_mutex_lock(&tier->write_lock);
-    index_entry_t* entry = (index_entry_t*)hashtable_lookup(tier->index, id);
-    bool found = entry && (!entry->expires_at || entry->expires_at > (uint64_t)time(NULL));
-    bool ok = found && append_record(tier, id, (const uint8_t*)&deadline, EXPIRATION_RECORD);
-    if (ok) entry->expires_at = deadline;
+    index_entry_t* entry;
+    bool ok = prepare_append(tier, id, EXPIRATION_RECORD, &entry) &&
+              append_record(tier, id, (const uint8_t*)&deadline, EXPIRATION_RECORD);
+    if (ok) index_set_expiration(tier, id, entry, deadline);
     pthread_mutex_unlock(&tier->write_lock);
-    errno = ok ? 0 : found ? EIO : ENOENT;
+    if (ok) errno = 0;
     return ok;
 }
 
@@ -679,6 +839,14 @@ size_t cold_tier_doc_count(const cold_tier_t* tier) {
     return tier ? tier->doc_count : 0;
 }
 
+size_t cold_tier_index_bytes(cold_tier_t* tier) {
+    if (!tier) return 0;
+    pthread_mutex_lock(&tier->write_lock);
+    size_t bytes = tier->index_entry_bytes + hashtable_capacity(tier->index) * sizeof(ht_entry_t*);
+    pthread_mutex_unlock(&tier->write_lock);
+    return bytes;
+}
+
 sync_policy_t cold_tier_sync_policy(const cold_tier_t* tier) {
     return tier ? tier->sync_policy : SYNC_EVERYSEC;
 }
@@ -700,28 +868,15 @@ static bool replay_record(cold_tier_t* tier, const log_record_t* record, uint64_
             errno = EIO;
             return false;
         }
-        entry->expires_at = deadline;
+        index_set_expiration(tier, &record->key, entry, deadline);
     } else if (record->length == UINT32_MAX) {
-        if (entry) {
-            tier->doc_count--;
-            tier->total_bytes -= entry->payload_len;
-            hashtable_remove(tier->index, &record->key);
-            free(entry);
-        }
+        if (entry) index_remove(tier, &record->key, entry);
     } else {
-        if (entry) {
-            tier->total_bytes -= entry->payload_len;
-        } else {
-            entry = malloc(sizeof(*entry));
-            if (!entry || !hashtable_insert(tier->index, &record->key, (document_t*)entry)) {
-                free(entry);
-                errno = ENOMEM;
-                return false;
-            }
-            tier->doc_count++;
-        }
-        *entry = (index_entry_t){.offset = offset, .payload_len = record->length, .version = 1};
-        tier->total_bytes += record->length;
+        if (!entry) entry = index_add(tier, &record->key);
+        if (!entry) return false;
+        index_set_value(tier, &record->key, entry, (index_entry_t){
+            .offset = offset, .payload_len = record->length, .version = 1,
+        });
     }
     return true;
 }
@@ -756,11 +911,19 @@ bool cold_tier_recover(cold_tier_t* tier) {
     pthread_mutex_unlock(&tier->write_lock);
     return true;
 
-failed:
+failed: {
+    int error = errno;
+    if (error == ENOBUFS || error == EFBIG) {
+        fprintf(stderr, "%s\n", error == ENOBUFS ?
+                "CalderaDB recovery exceeded the cold-index budget. Increase --index-budget." :
+                "CalderaDB recovery exceeded the stored value limit. Increase --max-record-size.");
+    }
     fprintf(stderr, "CalderaDB recovery failed at offset %llu\n", (unsigned long long)offset);
     tier->healthy = false;
     pthread_mutex_unlock(&tier->write_lock);
+    errno = error;
     return false;
+}
 }
 
 enum { SOURCE_ID_SIZE = 16 };
@@ -818,9 +981,7 @@ static bool bind_standby(cold_tier_t* tier, const char* directory, const char* s
     return false;
 }
 
-static bool rewrite_log(cold_tier_t* tier, const char* backup_dir, bool replace_backup) {
-    if (!tier) return false;
-    pthread_mutex_lock(&tier->write_lock);
+static bool rewrite_log_locked(cold_tier_t* tier, const char* backup_dir, bool replace_backup) {
     bool ok = false;
     int destination_lock = -1;
     char target[sizeof(tier->data_path)];
@@ -855,6 +1016,22 @@ static bool rewrite_log(cold_tier_t* tier, const char* backup_dir, bool replace_
     snprintf(tmp_path, sizeof(tmp_path), "%s.XXXXXX", target);
     int fd = mkstemp(tmp_path);
     if (fd < 0) goto done;
+    if (backup_dir) {
+        struct stat source, destination;
+        bool space_ok = fstat(tier->fd, &source) == 0 && fstat(fd, &destination) == 0;
+        if (space_ok) {
+            uint64_t copies = source.st_dev == destination.st_dev ? 2 : 1;
+            space_ok = tier->live_log_bytes <= (UINT64_MAX - DISK_HEADROOM) / copies &&
+                       filesystem_has_space(fd, tier->live_log_bytes * copies + DISK_HEADROOM);
+        }
+        if (!space_ok) {
+            int error = errno;
+            close(fd);
+            unlink(tmp_path);
+            errno = error;
+            goto done;
+        }
+    }
     FILE* replacement = fdopen(fd, "ab+");
     if (!replacement) {
         close(fd);
@@ -873,6 +1050,7 @@ static bool rewrite_log(cold_tier_t* tier, const char* backup_dir, bool replace_
         fwrite(log_magic, 1, LOG_HEADER_SIZE, replacement) != LOG_HEADER_SIZE) goto cleanup_iter;
     uint64_t offset = LOG_HEADER_SIZE;
     uint64_t now = time(NULL);
+    uint64_t earliest_expiration = 0;
     doc_id_t key;
     document_t* value;
     while (hashtable_iter_next(iter, &key, &value)) {
@@ -896,6 +1074,8 @@ static bool rewrite_log(cold_tier_t* tier, const char* backup_dir, bool replace_
             if (!write_record(replacement, &key, (const uint8_t*)&entry->expires_at,
                               EXPIRATION_RECORD)) goto cleanup_iter;
             offset += RECORD_OVERHEAD + key.len + 8;
+            if (!earliest_expiration || entry->expires_at < earliest_expiration)
+                earliest_expiration = entry->expires_at;
         }
     }
     if (fflush(replacement) != 0 || fdatasync(fd) != 0) goto cleanup_iter;
@@ -917,14 +1097,12 @@ static bool rewrite_log(cold_tier_t* tier, const char* backup_dir, bool replace_
         while (hashtable_iter_next(publish, &key, &value)) {
             index_entry_t* entry = (index_entry_t*)value;
             if (entry->compacted_offset == UINT64_MAX) {
-                tier->total_bytes -= entry->payload_len;
-                tier->doc_count--;
-                hashtable_remove(tier->index, &key);
-                free(entry);
+                index_remove(tier, &key, entry);
             } else {
                 entry->offset = entry->compacted_offset;
             }
         }
+        tier->earliest_expiration = earliest_expiration;
         ok = fsync(dir_fd) == 0;
         if (!ok) tier->healthy = false;
         tier->bytes_since_sync = 0;
@@ -941,6 +1119,13 @@ cleanup_iter:
     }
 done:
     if (destination_lock >= 0) close(destination_lock);
+    return ok;
+}
+
+static bool rewrite_log(cold_tier_t* tier, const char* backup_dir, bool replace_backup) {
+    if (!tier) return false;
+    pthread_mutex_lock(&tier->write_lock);
+    bool ok = rewrite_log_locked(tier, backup_dir, replace_backup);
     pthread_mutex_unlock(&tier->write_lock);
     return ok;
 }

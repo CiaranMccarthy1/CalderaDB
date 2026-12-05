@@ -25,6 +25,13 @@ void signal_handler(int sig) {
 
 /* Thread-local buffer for responses to avoid malloc/free since server doesn't free */
 static __thread char resp_buf[CALDERADB_BINARY_LIMIT + 64];
+static pthread_mutex_t scan_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static const char* mutation_error(const char* fallback) {
+    if (errno == ENOSPC) return "-ERR disk capacity reached\r\n";
+    if (errno == ENOBUFS) return "-ERR index capacity reached\r\n";
+    return fallback;
+}
 
 static int hex_digit(char digit) {
     if (digit >= '0' && digit <= '9') return digit - '0';
@@ -98,6 +105,7 @@ uint8_t* request_handler(void* ctx, const uint8_t* req, size_t req_len, size_t* 
     calderadb_engine_t* engine = (calderadb_engine_t*)ctx;
     
     if (req_len >= 5 && memcmp(req, "BSET ", 5) == 0) {
+        const char* reply = "-ERR binary SET failed\r\n";
         const uint8_t* newline = memchr(req, '\n', req_len);
         const uint8_t* space = newline ? memchr(req + 5, ' ', newline - req - 5) : NULL;
         if (space && space > req + 5 && space - req - 5 < 4096) {
@@ -110,12 +118,15 @@ uint8_t* request_handler(void* ctx, const uint8_t* req, size_t req_len, size_t* 
                 *resp_len = 5;
                 return (uint8_t*)"+OK\r\n";
             }
+            reply = mutation_error(reply);
         }
-        *resp_len = strlen("-ERR binary SET failed\r\n");
-        return (uint8_t*)"-ERR binary SET failed\r\n";
+        *resp_len = strlen(reply);
+        return (uint8_t*)reply;
     }
 
     if (req_len >= 5 && memcmp(req, "SCAN ", 5) == 0) {
+        /* Bound concurrent copies of long keys while responses are assembled. */
+        pthread_mutex_lock(&scan_lock);
         size_t args_len = req_len - 5;
         char* args = malloc(args_len + 1);
         if (args) {
@@ -126,6 +137,7 @@ uint8_t* request_handler(void* ctx, const uint8_t* req, size_t req_len, size_t* 
         } else {
             snprintf(resp_buf, sizeof(resp_buf), "-ERR scan failed\r\n");
         }
+        pthread_mutex_unlock(&scan_lock);
         *resp_len = strlen(resp_buf);
         return (uint8_t*)resp_buf;
     }
@@ -157,7 +169,7 @@ uint8_t* request_handler(void* ctx, const uint8_t* req, size_t req_len, size_t* 
             if (engine_set(engine, key, (const uint8_t*)value, strlen(value))) {
                 snprintf(resp_buf, sizeof(resp_buf), "+OK\r\n");
             } else {
-                snprintf(resp_buf, sizeof(resp_buf), "-ERR internal error\r\n");
+                snprintf(resp_buf, sizeof(resp_buf), "%s", mutation_error("-ERR internal error\r\n"));
             }
         } else {
             snprintf(resp_buf, sizeof(resp_buf), "-ERR invalid SET syntax\r\n");
@@ -175,7 +187,7 @@ uint8_t* request_handler(void* ctx, const uint8_t* req, size_t req_len, size_t* 
                 (const uint8_t*)value, strlen(value));
             reply = result == ENGINE_CAS_UPDATED ? "+OK\r\n" :
                     result == ENGINE_CAS_MISMATCH ? "-MISMATCH\r\n" :
-                    "-ERR storage failure\r\n";
+                    mutation_error("-ERR storage failure\r\n");
         }
         snprintf(resp_buf, sizeof(resp_buf), "%s", reply);
     } else if (strncmp(cmd_buf, "BGET ", 5) == 0) {
@@ -216,7 +228,7 @@ uint8_t* request_handler(void* ctx, const uint8_t* req, size_t req_len, size_t* 
             *arg++ = '\0';
             if (arg[0] == '0' && !arg[1]) seconds = 0;
             reply = engine_expire(engine, key, seconds) ? "+OK\r\n" :
-                    errno == ENOENT ? "-NOT_FOUND\r\n" : "-ERR storage failure\r\n";
+                    errno == ENOENT ? "-NOT_FOUND\r\n" : mutation_error("-ERR storage failure\r\n");
         }
         snprintf(resp_buf, sizeof(resp_buf), "%s", reply);
     } else if (strncmp(cmd_buf, "DEL ", 4) == 0) {
@@ -225,7 +237,7 @@ uint8_t* request_handler(void* ctx, const uint8_t* req, size_t req_len, size_t* 
             snprintf(resp_buf, sizeof(resp_buf), "+OK\r\n");
         } else {
             snprintf(resp_buf, sizeof(resp_buf), "%s", errno == ENOENT ?
-                     "-NOT_FOUND\r\n" : "-ERR storage failure\r\n");
+                     "-NOT_FOUND\r\n" : mutation_error("-ERR storage failure\r\n"));
         }
     } else if (strcmp(cmd_buf, "COMPACT") == 0 || strcmp(cmd_buf, "BACKUP") == 0) {
         cold_tier_t* tier = engine_cold_tier(engine);
@@ -246,10 +258,10 @@ uint8_t* request_handler(void* ctx, const uint8_t* req, size_t req_len, size_t* 
         uint64_t last_sync = cold_tier_last_sync_time(cold);
         
         snprintf(resp_buf, sizeof(resp_buf), 
-            "+gets:%zu sets:%zu dels:%zu hot_hits:%zu cold_hits:%zu misses:%zu hot_docs:%zu hot_bytes:%zu cold_docs:%zu cold_bytes:%zu sync_policy:%s unsynced_bytes:%lu last_sync:%lu log_bytes:%llu writable:%d\r\n",
+            "+gets:%zu sets:%zu dels:%zu hot_hits:%zu cold_hits:%zu misses:%zu hot_docs:%zu hot_bytes:%zu cold_docs:%zu cold_bytes:%zu index_bytes:%zu sync_policy:%s unsynced_bytes:%lu last_sync:%lu log_bytes:%llu writable:%d\r\n",
             s.total_gets, s.total_sets, s.total_dels, s.hot_hits, s.cold_hits, s.misses,
             hot_tier_doc_count(hot), hot_tier_used_bytes(hot),
-            cold_tier_doc_count(cold), cold_tier_total_bytes(cold),
+            cold_tier_doc_count(cold), cold_tier_total_bytes(cold), cold_tier_index_bytes(cold),
             pol_str, (unsigned long)unsynced, (unsigned long)last_sync,
             (unsigned long long)cold_tier_log_bytes(cold), cold_tier_healthy(cold));
     } else {
@@ -282,6 +294,10 @@ static void print_usage(const char* prog) {
     printf("  --port <port>                 TCP port for incoming client connections (default: 9090)\n");
     printf("  --data-dir <path>             Filesystem directory for cold tier storage (default: ./calderadb-data)\n");
     printf("  --hot-capacity <MB>           Maximum RAM capacity allocated for hot tier (in MB) (default: 1024)\n");
+    printf("  --disk-budget <MiB>           Budget for the log plus compaction copy (default: 65536)\n");
+    printf("  --index-budget <MiB>          Cold index memory budget (default: 128)\n");
+    printf("  --max-record-size <MiB>       Stored value size limit (default: 1)\n");
+    printf("  --max-connections <count>     Active connection limit (default and maximum: 128)\n");
     printf("  --sync-policy <always|everysec|no>  Durability sync policy for cold tier (default: everysec)\n");
     printf("  --sync-policy=<val>           Durability sync policy for cold tier\n");
     printf("  --promote                     Fence snapshot updates and serve the replica\n");
@@ -330,10 +346,20 @@ int main(int argc, char** argv) {
         } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
             if (!config_parse_number(argv[++i], 65535, &config.port)) goto invalid;
         } else if (strcmp(argv[i], "--hot-capacity") == 0 && i + 1 < argc) {
+            if (!config_parse_mib(argv[++i], 1048576, &config.hot_capacity_bytes)) goto invalid;
+        } else if (strcmp(argv[i], "--disk-budget") == 0 && i + 1 < argc) {
             int mb;
-            if (!config_parse_number(argv[++i], 1048576, &mb) ||
-                (size_t)mb > SIZE_MAX / (1024 * 1024)) goto invalid;
-            config.hot_capacity_bytes = (size_t)mb * 1024 * 1024;
+            if (!config_parse_number(argv[++i], INT_MAX, &mb)) goto invalid;
+            config.storage_limits.disk_bytes = (uint64_t)mb * 1024 * 1024;
+        } else if (strcmp(argv[i], "--index-budget") == 0 && i + 1 < argc) {
+            if (!config_parse_mib(argv[++i], INT_MAX, &config.storage_limits.index_bytes))
+                goto invalid;
+        } else if (strcmp(argv[i], "--max-record-size") == 0 && i + 1 < argc) {
+            if (!config_parse_mib(argv[++i], 4095, &config.storage_limits.max_value_bytes))
+                goto invalid;
+        } else if (strcmp(argv[i], "--max-connections") == 0 && i + 1 < argc) {
+            if (!config_parse_number(argv[++i], CALDERADB_MAX_CONNECTIONS, &config.max_connections))
+                goto invalid;
         } else if (strcmp(argv[i], "--sync-policy") == 0 && i + 1 < argc) {
             config.sync_policy = config_parse_sync_policy(argv[++i]);
         } else if (strncmp(argv[i], "--sync-policy=", 14) == 0) {
@@ -346,12 +372,14 @@ int main(int argc, char** argv) {
     if (config.sync_policy == (sync_policy_t)-1 || compact + promote + initialize + migrate > 1 ||
         (promote && getenv("CALDERADB_REPLICA_DIR"))) goto invalid;
     if (initialize || migrate) {
-        bool ok = initialize ? cold_tier_initialize(config.data_dir) : cold_tier_migrate(config.data_dir);
+        bool ok = initialize ? cold_tier_initialize(config.data_dir) :
+                  cold_tier_migrate_with_limits(config.data_dir, &config.storage_limits);
         if (!ok) perror(initialize ? "CalderaDB initialization" : "CalderaDB migration");
         return ok ? 0 : 1;
     }
     if (compact) {
-        cold_tier_t* tier = cold_tier_open(config.data_dir, SYNC_ALWAYS, false);
+        cold_tier_t* tier = cold_tier_open_with_limits(config.data_dir, SYNC_ALWAYS, false,
+                                                      &config.storage_limits);
         if (!tier) {
             perror("CalderaDB open for compaction");
             return 1;
@@ -377,7 +405,8 @@ int main(int argc, char** argv) {
     printf("Hot tier capacity: %zu MB\n", config.hot_capacity_bytes / (1024 * 1024));
     printf("Sync policy: %s\n", config_sync_policy_to_string(config.sync_policy));
     
-    calderadb_engine_t* engine = engine_open(config.hot_capacity_bytes, config.data_dir, config.sync_policy, promote);
+    calderadb_engine_t* engine = engine_open_with_limits(config.hot_capacity_bytes, config.data_dir,
+        config.sync_policy, promote, &config.storage_limits);
     if (!engine) {
         if (errno == ENOENT)
             fprintf(stderr, "CalderaDB store missing. Check the data path and mount. Use --init for a new store.\n");
@@ -387,7 +416,7 @@ int main(int argc, char** argv) {
     }
     
     /* Create TCP server */
-    tcp_server_t* server = tcp_server_create(config.port, 128, request_handler, engine);
+    tcp_server_t* server = tcp_server_create(config.port, config.max_connections, request_handler, engine);
     if (!server) {
         fprintf(stderr, "Failed to create server\n");
         engine_destroy(engine);

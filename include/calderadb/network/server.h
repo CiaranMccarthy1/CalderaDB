@@ -9,6 +9,8 @@
 
 #define CALDERADB_SCAN_HEADER_LIMIT (4 * 65536 + 32)
 #define CALDERADB_BINARY_LIMIT (1024 * 1024)
+#define CALDERADB_MAX_CONNECTIONS 128
+#define CALDERADB_UPLOAD_BUDGET (16 * 1024 * 1024)
 
 /* Opaque type */
 typedef struct tcp_server tcp_server_t;

@@ -19,6 +19,14 @@ struct hot_tier {
     pthread_mutex_t lru_lock;
 };
 
+size_t hot_tier_document_bytes(const document_t* doc) {
+    /* The document and its hash entry each own a copy of the key. */
+    size_t fixed = sizeof(document_t) + sizeof(ht_entry_t) + 1;
+    if (doc->id.len > (SIZE_MAX - fixed) / 2) return SIZE_MAX;
+    size_t overhead = fixed + doc->id.len * 2;
+    return doc->size_bytes > SIZE_MAX - overhead ? SIZE_MAX : doc->size_bytes + overhead;
+}
+
 // O(1) intrusive LRU list operations
 static void lru_detach(hot_tier_t* tier, document_t* doc) {
     if (!tier || !doc) return;
@@ -91,15 +99,15 @@ bool hot_tier_insert(hot_tier_t* tier, document_t* doc) {
     if (existing) {
         lru_detach(tier, existing);
         hashtable_remove(tier->documents, &doc->id);
-        size_t old_size = existing->size_bytes + sizeof(doc_id_t) + sizeof(document_t);
+        size_t old_size = hot_tier_document_bytes(existing);
         tier->used_bytes -= old_size;
         tier->doc_count--;
         document_free(existing);
     }
     pthread_mutex_unlock(&tier->lru_lock);
 
-    size_t doc_size = doc->size_bytes + sizeof(doc_id_t) + sizeof(document_t);
-    if (tier->used_bytes + doc_size > tier->capacity_bytes) {
+    size_t doc_size = hot_tier_document_bytes(doc);
+    if (doc_size > tier->capacity_bytes - tier->used_bytes) {
         pthread_rwlock_unlock(&tier->ht_lock);
         return false;
     }
@@ -155,7 +163,7 @@ bool hot_tier_remove(hot_tier_t* tier, const doc_id_t* id) {
     pthread_mutex_lock(&tier->lru_lock);
     lru_detach(tier, doc);
     pthread_mutex_unlock(&tier->lru_lock);
-    size_t doc_size = doc->size_bytes + sizeof(doc_id_t) + sizeof(document_t);
+    size_t doc_size = hot_tier_document_bytes(doc);
     if (hashtable_remove(tier->documents, id)) {
         tier->used_bytes -= doc_size;
         tier->doc_count--;
@@ -179,7 +187,7 @@ document_t* hot_tier_evict_one(hot_tier_t* tier) {
         lru_detach(tier, victim);
         pthread_mutex_unlock(&tier->lru_lock);
         hashtable_remove(tier->documents, &victim->id);
-        size_t doc_size = victim->size_bytes + sizeof(doc_id_t) + sizeof(document_t);
+        size_t doc_size = hot_tier_document_bytes(victim);
         tier->used_bytes -= doc_size;
         tier->doc_count--;
         victim->location = TIER_COLD;
