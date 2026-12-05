@@ -329,18 +329,53 @@ nonblocking `-ERR server busy` reply before closing the new connection.
 
 Authenticate with the admin token and send `COMPACT` to reclaim space with
 the server running. Set `CALDERADB_BACKUP_DIR` to an existing, dedicated
-directory and send `BACKUP` to publish a point-in-time `data.flux`. Backup
-refuses to overwrite an existing snapshot or publish to a directory marked
-as a standby or promoted store. Both commands hold the storage
-lock while copying, so writes and disk reads can pause. Allow room for a
-second copy of the live records.
+directory and send `BACKUP <name>` to publish a point-in-time `<name>.flux`
+file. Names are 1–64 ASCII letters, digits, hyphens, or underscores. The
+names `data` and `index` are reserved. The
+unnamed `BACKUP` command still writes `data.flux`. Backups refuse to overwrite
+an existing snapshot or publish to a standby or promoted store. Both backup
+and compaction hold the storage lock while copying, so writes and disk reads
+can pause. Allow room for a second copy of the live records.
 
 For offline compaction, stop the server and run
 `bin/calderadb --data-dir /path/to/data --compact`. For an offline backup,
-copy `data.flux` from the stopped server to backup storage. To verify either
-type of backup, restore the copy into a fresh directory, start a separate
-instance on an unused port, and check a known value and a known deletion. Restore on the same
-byte order. The index is rebuilt from the log.
+copy `data.flux` from the stopped server to backup storage.
+
+#### Scheduled copies and retention
+
+1. Generate a unique UTC name for each run, such as `20261205T221500Z-daily`.
+   Connect to the instance, authenticate with its admin token, send
+   `BACKUP 20261205T221500Z-daily`, and require a `+OK` reply before treating
+   that run as successful.
+2. Verify the snapshot with
+   `bin/calderadb --verify-backup /path/to/backups/20261205T221500Z-daily.flux`.
+   Verification opens the file read-only, checks the header and every record,
+   and rejects incomplete or corrupted snapshots. Supply larger index or
+   record limits if that store requires them.
+3. Transfer the snapshot and its SHA-256 digest to protected storage reachable
+   after loss of the primary host. Stage the transfer under a temporary name,
+   compare the destination digest against the source, then publish the final
+   name. Keep the snapshot owner-only and record the time the copy was verified.
+4. Apply retention only to completed, verified copies after a newer copy has
+   been verified. Choose a policy that meets your recovery requirements. A
+   starting point is seven daily and four weekly copies.
+
+If publication returns an error or the connection closes before the reply,
+the named file may already be visible. Retry with a new name. A file with a
+temporary suffix such as `.flux.XXXXXX` is a staging artifact.
+Remove abandoned staging files only after confirming the publisher has stopped.
+
+#### Timed restore drill
+
+1. Start a timer before retrieving a verified off-host snapshot. Create a fresh
+   directory owned by the service user, copy the snapshot to `data.flux` with
+   mode `0600`, and verify it again. Use a host with the same byte order.
+2. Start a separate instance pointed at that directory on an unused loopback
+   port, with credentials for the drill and the backup and replica destinations
+   unset. The server rebuilds its index from the snapshot.
+3. Authenticate and require `READY`. Check a known live value, a known deletion,
+   and expiration behavior if the workload uses it. Record the snapshot age
+   and the elapsed time until those checks pass. Shut down the drill instance.
 
 ### Asynchronous replication and manual promotion
 
@@ -392,10 +427,16 @@ CalderaDB includes 5 dedicated unit test suites:
 # Execute the C unit tests and Python TCP integration tests
 make all test
 python3 tests/testServer.py
+python3 tests/testPublication.py
 
 # Run C tests and benchmarks under ASan and UBSan
 make debug
 ```
+
+The Linux publication suite stops real test processes immediately before and
+after file sync, publication, and directory sync. It checks which generation
+can reopen, whether acknowledged writes and deletions survive, and whether
+retries preserve existing snapshots. It also injects a directory sync error.
 
 ---
 

@@ -17,3 +17,4 @@ jobs:
           fi
           make all test CFLAGS="$flags"
           python3 tests/testServer.py
+          python3 tests/testPublication.py

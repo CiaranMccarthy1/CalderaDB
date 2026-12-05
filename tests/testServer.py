@@ -234,6 +234,72 @@ with tempfile.TemporaryDirectory() as tmp:
 print("TCP authentication, binary values, TTL, scans, online maintenance and promotion passed")
 
 
+with tempfile.TemporaryDirectory() as tmp:
+    directory = Path(tmp)
+    data = directory / "data"
+    backups = directory / "backups"
+    backups.mkdir()
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    assert maintenance(data, "--init") == 0
+    env = dict(TEST_ENV, CALDERADB_CLIENT_TOKEN="test-client",
+               CALDERADB_ADMIN_TOKEN="test-admin", CALDERADB_BACKUP_DIR=str(backups))
+    server = start(data, port, env=env)
+    try:
+        with connect(server, port) as client, client.makefile("rb") as replies:
+            client.sendall(b"AUTH test-client\nBACKUP denied\nAUTH test-admin\n"
+                           b"SET marker first\nBACKUP 20261205T221500Z\n"
+                           b"DEL marker\nBACKUP 20261205T221600Z\n"
+                           b"BACKUP 20261205T221500Z\nBACKUP ../outside\nBACKUP index\n")
+            assert [replies.readline() for _ in range(10)] == [
+                b"+OK\r\n", b"-ERR admin access required\r\n", b"+OK\r\n",
+                b"+OK\r\n", b"+OK\r\n", b"+OK\r\n", b"+OK\r\n",
+                b"-ERR backup already exists\r\n", b"-ERR maintenance failed\r\n",
+                b"-ERR maintenance failed\r\n",
+            ]
+    finally:
+        server.terminate()
+        assert server.wait(timeout=5) == 0
+
+    assert sorted(path.name for path in backups.glob("*.flux")) == [
+        "20261205T221500Z.flux", "20261205T221600Z.flux", "index.flux",
+    ]
+    assert not (directory / "outside.flux").exists()
+    for name, value in (("20261205T221500Z", b"+first\r\n"), ("20261205T221600Z", b"-NOT_FOUND\r\n")):
+        restored = directory / name
+        restored.mkdir()
+        copy = restored / "data.flux"
+        shutil.copy2(backups / (name + ".flux"), copy)
+        original = copy.read_bytes()
+        copy.chmod(0o400)
+        verify = ["bin/calderadb", "--verify-backup", str(copy)]
+        subprocess.run(verify, env=TEST_ENV, stdout=subprocess.DEVNULL, check=True, timeout=5)
+        assert copy.read_bytes() == original
+        assert not (restored / "index.flux").exists()
+        copy.chmod(0o600)
+        server = start(restored, port)
+        try:
+            with connect(server, port) as client, client.makefile("rb") as replies:
+                client.sendall(b"GET marker\n")
+                assert replies.readline() == value
+        finally:
+            server.terminate()
+            assert server.wait(timeout=5) == 0
+
+    damaged = directory / "damaged.flux"
+    original = (backups / "20261205T221500Z.flux").read_bytes()
+    damaged.write_bytes(original[:-1])
+    damaged.chmod(0o400)
+    result = subprocess.run(["bin/calderadb", "--verify-backup", str(damaged)],
+                            env=TEST_ENV, stdout=subprocess.DEVNULL, timeout=5)
+    assert result.returncode == 1
+    assert damaged.read_bytes() == original[:-1]
+    assert not (directory / "index.flux").exists()
+
+print("Named backup, verification and restore checks passed")
+
+
 def legacy_record(key, length, payload, checksum):
     return struct.pack("=I", len(key)) + key + struct.pack("=I", length) + payload + struct.pack("=Q", checksum)
 

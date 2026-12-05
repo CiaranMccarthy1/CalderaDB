@@ -239,11 +239,17 @@ uint8_t* request_handler(void* ctx, const uint8_t* req, size_t req_len, size_t* 
             snprintf(resp_buf, sizeof(resp_buf), "%s", errno == ENOENT ?
                      "-NOT_FOUND\r\n" : mutation_error("-ERR storage failure\r\n"));
         }
-    } else if (strcmp(cmd_buf, "COMPACT") == 0 || strcmp(cmd_buf, "BACKUP") == 0) {
-        cold_tier_t* tier = engine_cold_tier(engine);
-        bool ok = cmd_buf[0] == 'C' ? cold_tier_compact(tier) :
-                  cold_tier_backup(tier, getenv("CALDERADB_BACKUP_DIR"));
+    } else if (strcmp(cmd_buf, "COMPACT") == 0) {
+        bool ok = cold_tier_compact(engine_cold_tier(engine));
         snprintf(resp_buf, sizeof(resp_buf), "%s", ok ? "+OK\r\n" : "-ERR maintenance failed\r\n");
+    } else if (strcmp(cmd_buf, "BACKUP") == 0 || strncmp(cmd_buf, "BACKUP ", 7) == 0) {
+        cold_tier_t* tier = engine_cold_tier(engine);
+        const char* directory = getenv("CALDERADB_BACKUP_DIR");
+        bool ok = cmd_buf[6] ? cold_tier_backup_named(tier, directory, cmd_buf + 7) :
+                               cold_tier_backup(tier, directory);
+        const char* reply = ok ? "+OK\r\n" :
+            directory && errno == EEXIST ? "-ERR backup already exists\r\n" : "-ERR maintenance failed\r\n";
+        snprintf(resp_buf, sizeof(resp_buf), "%s", reply);
     } else if (strcmp(cmd_buf, "READY") == 0) {
         snprintf(resp_buf, sizeof(resp_buf), "%s", cold_tier_healthy(engine_cold_tier(engine)) ?
                  "+READY\r\n" : "-ERR storage unhealthy\r\n");
@@ -304,6 +310,7 @@ static void print_usage(const char* prog) {
     printf("  --compact                     Compact the data directory and exit\n");
     printf("  --init                        Initialize a new data directory and exit\n");
     printf("  --migrate                     Upgrade an offline legacy log to v2 and exit\n");
+    printf("  --verify-backup <path>        Check a snapshot without modifying it and exit\n");
     printf("  --allow-unauthenticated       Allow token-free access for local development\n");
     printf("  --config <path>               Load configuration file\n");
     printf("  --help, -h                    Show this help message\n");
@@ -323,6 +330,7 @@ int main(int argc, char** argv) {
     bool promote = false;
     bool initialize = false;
     bool migrate = false;
+    const char* verify_path = NULL;
     bool allow_unauthenticated = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
@@ -338,6 +346,8 @@ int main(int argc, char** argv) {
             initialize = true;
         } else if (strcmp(argv[i], "--migrate") == 0) {
             migrate = true;
+        } else if (strcmp(argv[i], "--verify-backup") == 0 && i + 1 < argc) {
+            verify_path = argv[++i];
         } else if (strcmp(argv[i], "--allow-unauthenticated") == 0) {
             allow_unauthenticated = true;
         } else if (strcmp(argv[i], "--data-dir") == 0 && i + 1 < argc) {
@@ -369,8 +379,17 @@ int main(int argc, char** argv) {
         }
     }
     
-    if (config.sync_policy == (sync_policy_t)-1 || compact + promote + initialize + migrate > 1 ||
+    if (config.sync_policy == (sync_policy_t)-1 ||
+        compact + promote + initialize + migrate + (verify_path != NULL) > 1 ||
         (promote && getenv("CALDERADB_REPLICA_DIR"))) goto invalid;
+    if (verify_path) {
+        if (!cold_tier_verify_backup(verify_path, &config.storage_limits)) {
+            perror("CalderaDB verify backup");
+            return 1;
+        }
+        puts("Backup verified.");
+        return 0;
+    }
     if (initialize || migrate) {
         bool ok = initialize ? cold_tier_initialize(config.data_dir) :
                   cold_tier_migrate_with_limits(config.data_dir, &config.storage_limits);

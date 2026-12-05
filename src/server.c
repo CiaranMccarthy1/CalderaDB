@@ -381,7 +381,8 @@ static void* client_thread(void* arg) {
                     reply = "-ERR authentication required\r\n";
                 } else if (!administrator &&
                            ((command_len == 7 && memcmp(buffer, "COMPACT", 7) == 0) ||
-                            (command_len == 6 && memcmp(buffer, "BACKUP", 6) == 0))) {
+                            (command_len >= 6 && memcmp(buffer, "BACKUP", 6) == 0 &&
+                             (command_len == 6 || buffer[6] == ' ')))) {
                     reply = "-ERR admin access required\r\n";
                 }
                 if (reply) {

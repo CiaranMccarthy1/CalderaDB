@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -56,7 +57,8 @@ static const uint8_t log_magic[] = "CALDERA2";
 enum { RECORD_HEADER_SIZE = 16, RECORD_OVERHEAD = 24 };
 enum { INITIAL_BUCKETS = 1024, DISK_HEADROOM = 4 * 1024 * 1024 };
 
-static bool rewrite_log_locked(cold_tier_t* tier, const char* backup_dir, bool replace_backup);
+static bool rewrite_log_locked(cold_tier_t* tier, const char* backup_dir, bool replace_backup,
+                               const char* filename);
 
 // ponytail: real xxHash64 in ~30 lines
 #define XXH_PRIME64_1 0x9E3779B185EBCA87ULL
@@ -226,6 +228,17 @@ static bool initialize_log(cold_tier_t* tier, const char* directory) {
     return publish_new_file(tier->data_path, directory, log_magic, LOG_HEADER_SIZE);
 }
 
+static bool valid_limits(const cold_tier_limits_t* limits) {
+    if (limits->disk_bytes >= LOG_HEADER_SIZE * 2 &&
+        limits->index_bytes >= INITIAL_BUCKETS * sizeof(ht_entry_t*)) return true;
+    errno = EINVAL;
+    return false;
+}
+
+static const cold_tier_limits_t default_limits = {
+    CALDERADB_DEFAULT_DISK_BUDGET, CALDERADB_DEFAULT_INDEX_BUDGET, 0,
+};
+
 typedef enum { OPEN_EXISTING, CREATE_IF_MISSING, INITIALIZE, PROMOTE, MIGRATE } open_mode_t;
 
 static cold_tier_t* open_store(const char* data_dir, sync_policy_t sync_policy, open_mode_t mode,
@@ -239,13 +252,9 @@ static cold_tier_t* open_store(const char* data_dir, sync_policy_t sync_policy, 
     if (!tier) return NULL;
     tier->index_fd = -1;
     tier->live_log_bytes = LOG_HEADER_SIZE;
-    tier->limits = limits ? *limits : (cold_tier_limits_t){
-        CALDERADB_DEFAULT_DISK_BUDGET, CALDERADB_DEFAULT_INDEX_BUDGET, 0,
-    };
-    if (tier->limits.disk_bytes < LOG_HEADER_SIZE * 2 ||
-        tier->limits.index_bytes < INITIAL_BUCKETS * sizeof(ht_entry_t*)) {
+    tier->limits = limits ? *limits : default_limits;
+    if (!valid_limits(&tier->limits)) {
         free(tier);
-        errno = EINVAL;
         return NULL;
     }
     
@@ -379,6 +388,17 @@ bool cold_tier_migrate_with_limits(const char* directory, const cold_tier_limits
     return ok && closed;
 }
 
+static void destroy_index(hashtable_t* index) {
+    if (!index) return;
+    ht_iter_t* iter = hashtable_iter_create(index);
+    if (iter) {
+        document_t* value;
+        while (hashtable_iter_next(iter, NULL, &value)) free(value);
+        hashtable_iter_destroy(iter);
+    }
+    hashtable_destroy(index);
+}
+
 bool cold_tier_close(cold_tier_t* tier) {
     if (!tier) return true;
     
@@ -405,18 +425,7 @@ bool cold_tier_close(cold_tier_t* tier) {
         }
     }
     
-    if (tier->index) {
-        ht_iter_t* iter = hashtable_iter_create(tier->index);
-        if (iter) {
-            doc_id_t key;
-            document_t* val;
-            while (hashtable_iter_next(iter, &key, &val)) {
-                free(val); // index_entry_t
-            }
-            hashtable_iter_destroy(iter);
-        }
-        hashtable_destroy(tier->index);
-    }
+    destroy_index(tier->index);
     if (tier->index_fd >= 0) close(tier->index_fd);
     pthread_mutex_destroy(&tier->write_lock);
     free(tier);
@@ -662,7 +671,7 @@ static bool prepare_append(cold_tier_t* tier, const doc_id_t* id, uint32_t lengt
 
         bool expired = tier->earliest_expiration && tier->earliest_expiration <= now;
         bool reclaimable = !index_full && tier->current_offset > tier->live_log_bytes;
-        if (attempt || (!expired && !reclaimable) || !rewrite_log_locked(tier, NULL, false))
+        if (attempt || (!expired && !reclaimable) || !rewrite_log_locked(tier, NULL, false, NULL))
             return false;
     }
 }
@@ -898,7 +907,7 @@ static bool replay_record(cold_tier_t* tier, const log_record_t* record, uint64_
     return true;
 }
 
-bool cold_tier_recover(cold_tier_t* tier) {
+static bool recover_log(cold_tier_t* tier, bool repair_tail) {
     if (!tier) return false;
     pthread_mutex_lock(&tier->write_lock);
 
@@ -914,7 +923,7 @@ bool cold_tier_recover(cold_tier_t* tier) {
     while (offset < (uint64_t)end) {
         log_record_t record;
         if (!read_record(tier, (uint64_t)end - offset, &record)) {
-            if (errno != ENODATA || ftruncate(tier->fd, offset) != 0 ||
+            if (!repair_tail || errno != ENODATA || ftruncate(tier->fd, offset) != 0 ||
                 fdatasync(tier->fd) != 0 || fseeko(tier->data_fp, offset, SEEK_SET) != 0)
                 goto failed;
             break;
@@ -941,6 +950,45 @@ failed: {
     errno = error;
     return false;
 }
+}
+
+bool cold_tier_recover(cold_tier_t* tier) {
+    return recover_log(tier, true);
+}
+
+bool cold_tier_verify_backup(const char* path, const cold_tier_limits_t* limits) {
+    const cold_tier_limits_t* settings = limits ? limits : &default_limits;
+    if (!valid_limits(settings)) return false;
+    int fd = open_private(path, O_RDONLY);
+    if (fd < 0) return false;
+    FILE* fp = fdopen(fd, "rb");
+    if (!fp) {
+        int error = errno;
+        close(fd);
+        errno = error;
+        return false;
+    }
+
+    uint8_t magic[LOG_HEADER_SIZE];
+    bool ok = fread(magic, 1, sizeof(magic), fp) == sizeof(magic) &&
+              memcmp(magic, log_magic, sizeof(magic)) == 0;
+    if (!ok && !ferror(fp)) errno = EINVAL;
+    if (ok) {
+        cold_tier_t verifier = {
+            .fd = fd, .data_fp = fp, .limits = *settings, .live_log_bytes = LOG_HEADER_SIZE,
+            .write_lock = PTHREAD_MUTEX_INITIALIZER,
+        };
+        verifier.index = hashtable_create(INITIAL_BUCKETS);
+        ok = verifier.index && recover_log(&verifier, false);
+        int error = errno;
+        destroy_index(verifier.index);
+        pthread_mutex_destroy(&verifier.write_lock);
+        errno = error;
+    }
+    int error = errno;
+    bool closed = fclose(fp) == 0;
+    if (!ok) errno = error;
+    return ok && closed;
 }
 
 enum { SOURCE_ID_SIZE = 16 };
@@ -998,20 +1046,22 @@ static bool bind_standby(cold_tier_t* tier, const char* directory, const char* s
     return false;
 }
 
-static bool rewrite_log_locked(cold_tier_t* tier, const char* backup_dir, bool replace_backup) {
+enum { BACKUP_NAME_MAX = 64 };
+
+static bool rewrite_log_locked(cold_tier_t* tier, const char* backup_dir, bool replace_backup,
+                               const char* filename) {
     bool ok = false;
     int destination_lock = -1;
-    char target[sizeof(tier->data_path)];
+    char target[sizeof(tier->data_path) + BACKUP_NAME_MAX];
     if (backup_dir) {
-        int n = snprintf(target, sizeof(target), "%s/data.flux", backup_dir);
-        if (!*backup_dir || n < 0 || (size_t)n >= sizeof(target)) {
+        if (!*backup_dir || strlen(backup_dir) > CALDERADB_DATA_DIR_MAX) {
             errno = EINVAL;
             goto done;
         }
+        snprintf(target, sizeof(target), "%s/%s", backup_dir, filename ? filename : "data.flux");
         if (!check_directory(backup_dir)) goto done;
-        char path[sizeof(target)];
-        n = snprintf(path, sizeof(path), "%s/index.flux", backup_dir);
-        if (n < 0 || (size_t)n >= sizeof(path)) goto done;
+        char path[sizeof(tier->data_path)];
+        snprintf(path, sizeof(path), "%s/index.flux", backup_dir);
         destination_lock = open_private(path, O_RDWR | O_CREAT);
         if (destination_lock < 0 || flock(destination_lock, LOCK_EX | LOCK_NB) != 0) goto done;
 
@@ -1022,9 +1072,14 @@ static bool rewrite_log_locked(cold_tier_t* tier, const char* backup_dir, bool r
         if (replace_backup) {
             if (!bind_standby(tier, backup_dir, target)) goto done;
         } else {
-            bool standby;
+            bool standby, exists;
             snprintf(path, sizeof(path), "%s/standby", backup_dir);
             if (!check_optional_file(path, &standby) || standby) goto done;
+            if (!check_optional_file(target, &exists)) goto done;
+            if (exists) {
+                errno = EEXIST;
+                goto done;
+            }
         }
     } else {
         strcpy(target, tier->data_path);
@@ -1096,7 +1151,7 @@ static bool rewrite_log_locked(cold_tier_t* tier, const char* backup_dir, bool r
         }
     }
     if (fflush(replacement) != 0 || fdatasync(fd) != 0) goto cleanup_iter;
-    char directory[sizeof(tier->data_path)];
+    char directory[sizeof(target)];
     strcpy(directory, target);
     *strrchr(directory, '/') = '\0';
     int dir_fd = open(*directory ? directory : "/", O_RDONLY | O_DIRECTORY);
@@ -1135,28 +1190,45 @@ cleanup_iter:
         unlink(tmp_path);
     }
 done:
-    if (destination_lock >= 0) close(destination_lock);
+    if (destination_lock >= 0) {
+        int error = errno;
+        close(destination_lock);
+        errno = error;
+    }
     return ok;
 }
 
-static bool rewrite_log(cold_tier_t* tier, const char* backup_dir, bool replace_backup) {
+static bool rewrite_log(cold_tier_t* tier, const char* backup_dir, bool replace_backup,
+                        const char* filename) {
     if (!tier) return false;
     pthread_mutex_lock(&tier->write_lock);
-    bool ok = rewrite_log_locked(tier, backup_dir, replace_backup);
+    bool ok = rewrite_log_locked(tier, backup_dir, replace_backup, filename);
     pthread_mutex_unlock(&tier->write_lock);
     return ok;
 }
 
 bool cold_tier_compact(cold_tier_t* tier) {
-    return rewrite_log(tier, NULL, false);
+    return rewrite_log(tier, NULL, false, NULL);
 }
 
 bool cold_tier_backup(cold_tier_t* tier, const char* directory) {
-    return directory && rewrite_log(tier, directory, false);
+    return directory && rewrite_log(tier, directory, false, NULL);
+}
+
+bool cold_tier_backup_named(cold_tier_t* tier, const char* directory, const char* name) {
+    if (!directory || !name || !*name || strlen(name) > BACKUP_NAME_MAX ||
+        strcasecmp(name, "data") == 0 || strcasecmp(name, "index") == 0 ||
+        name[strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")]) {
+        errno = EINVAL;
+        return false;
+    }
+    char filename[BACKUP_NAME_MAX + sizeof(".flux")];
+    snprintf(filename, sizeof(filename), "%s.flux", name);
+    return rewrite_log(tier, directory, false, filename);
 }
 
 bool cold_tier_replicate(cold_tier_t* tier, const char* directory) {
-    return directory && rewrite_log(tier, directory, true);
+    return directory && rewrite_log(tier, directory, true, NULL);
 }
 
 bool cold_tier_healthy(const cold_tier_t* tier) {

@@ -46,6 +46,8 @@ bool cold_tier_scan(cold_tier_t* tier, const doc_id_t* prefix, const doc_id_t* a
 bool cold_tier_expire(cold_tier_t* tier, const doc_id_t* id, uint64_t deadline);
 bool cold_tier_replicate(cold_tier_t* tier, const char* directory);
 bool cold_tier_backup(cold_tier_t* tier, const char* directory);
+bool cold_tier_backup_named(cold_tier_t* tier, const char* directory, const char* name);
+bool cold_tier_verify_backup(const char* path, const cold_tier_limits_t* limits);
 bool cold_tier_compact(cold_tier_t* tier);
 
 /* Statistics and monitoring */
