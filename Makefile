@@ -76,3 +76,9 @@ clean:
 	rm -rf $(BUILD_DIR) $(BIN_DIR)
 
 -include $(LIB_OBJS:.o=.d) $(MAIN_OBJ:.o=.d) $(TEST_OBJS:.o=.d) $(BENCH_OBJS:.o=.d)
+.PHONY: ycsb-smoke ycsb-bench
+ycsb-smoke: all
+	python3 bench/ycsb/run.py --smoke
+
+ycsb-bench: all
+	python3 bench/ycsb/run.py

@@ -1,0 +1,13 @@
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>caldera</groupId>
+  <artifactId>ycsb-benchmark</artifactId>
+  <version>1.0</version>
+  <dependencies>
+    <dependency>
+      <groupId>site.ycsb</groupId>
+      <artifactId>core</artifactId>
+      <version>0.17.0</version>
+    </dependency>
+  </dependencies>
+</project>
